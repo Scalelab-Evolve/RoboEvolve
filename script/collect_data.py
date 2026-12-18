@@ -1,0 +1,836 @@
+"""Run task Sessions and collect observations through RuntimeManager commands."""
+from __future__ import annotations
+
+import argparse
+import json
+import signal
+from pathlib import Path
+from concurrent.futures import Future
+from functools import partial
+from dataclasses import asdict
+from importlib import import_module
+from inspect import signature
+from itertools import compress
+from operator import itemgetter
+from threading import Thread
+
+
+
+def _parse_visualizer(value):
+    """Parse the small launcher-compatible visualizer CSV without importing Kit."""
+    if value in (None, "", "none"):
+        return []
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _add_launcher_args(parser):
+    """Register Kit launcher flags while keeping the config entrypoint Kit-free.
+
+    Importing ``isaaclab.app`` resolves the IsaacLab launcher and Newton/USD native
+    bindings.  That import must happen after the RuntimeManager starts Kit, so the
+    entrypoint only mirrors the launcher CLI surface here.
+    """
+    parser.add_argument("--livestream", type=int, default=-1, choices=(0, 1, 2))
+    parser.add_argument("--xr", action="store_true", default=False)
+    parser.add_argument("--device", type=str, default="cuda:0")
+    parser.add_argument("--visualizer", "--viz", type=_parse_visualizer, default=[])
+    parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--info", action="store_true")
+    parser.add_argument("--experience", type=str, default="")
+    parser.add_argument("--deterministic", action="store_true", default=False)
+    parser.add_argument("--kit_args", type=str, default="")
+    parser.add_argument("--anim_recording_enabled", action="store_true")
+    parser.add_argument("--anim_recording_start_time", type=float, default=0)
+    parser.add_argument("--anim_recording_stop_time", type=float, default=10)
+    parser.add_argument("--max_visible_envs", type=int, default=argparse.SUPPRESS)
+
+
+def json_options(value):
+    try:
+        options = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    if not isinstance(options, dict):
+        raise argparse.ArgumentTypeError("options must be a JSON object")
+    return options
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, help="Runtime or collection YAML (default: the selected task category profile)")
+    parser.add_argument("--dataset", help="Override dataset@data (base, hdf5, lerobo, or a custom variant)")
+    parser.add_argument("--background", help="Override background@background (hdr or 3dgs)")
+    parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="Override a nested config value")
+    parser.add_argument("--task", help="Registered task name, e.g. kitchen.A_get_drink")
+    parser.add_argument("--program", metavar="MODULE:FUNCTION",
+                        help="Local controller called as function(task, session, **session_options). "
+                             "By default the scene advances 30 steps without robot commands.")
+    parser.add_argument("--task-options", type=json_options, default={})
+    parser.add_argument("--session-options", type=json_options, default={})
+    parser.add_argument("--debug", action="store_true", help="Pause at task checkpoints")
+    parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--num-envs", type=int, default=1)
+    parser.add_argument("--env-spacing", type=float, help="Distance in meters between replicated env origins")
+    parser.add_argument("--task-config", nargs="?", const="default",
+                        help="Task/scene catalog (default or YAML path)")
+    parser.add_argument("--scene-id", help="Choose one background ID within the task's scene pool")
+    parser.add_argument("--random-task-assets", action="store_true", help="Sample object models per env; articulated models must share topology")
+    parser.add_argument("--scheduling", choices=("sync", "async"), default=None,
+                        help="Command barrier mode (default: TaskCfg.scheduling)")
+    parser.add_argument("--planner-timeout", type=float, default=120.)
+    parser.add_argument("--planner-backend", choices=("curobo_v2", "pink"))
+    parser.add_argument("--planner-python", type=Path)
+    parser.add_argument("--planner-batch-size", type=int,
+                        help="Override the shared native IK/motion batch size")
+    parser.add_argument("--planner-ik-batch-size", type=int,
+                        help="Legacy alias when batch_size is absent; prefer --planner-batch-size")
+    parser.add_argument("--trajectory-dir", type=Path)
+    parser.add_argument("--record-through-completion", action="store_true",
+                        help="Keep recording until the Session ends, including motion after an absorbing success check")
+    parser.add_argument("--report", type=Path, help="Write task results and final state to JSON")
+    parser.add_argument("--headless", action="store_true")
+    parser.add_argument("--physics", choices=("physx", "newton_mjwarp", "newton_vbd", "mujoco-autobio"), default="physx")
+    parser.add_argument("--physics-options", type=json_options, default={}, help="Selected backend configuration overrides")
+    _add_launcher_args(parser)
+    return parser
+
+
+def parse_collection_args(argv=None):
+    """Resolve YAML defaults, launcher defaults, CLI flags, then dot overrides."""
+    from roboevolve.configs import CONFIG_ROOT, DEFAULT_COLLECT_CONFIG, compose_config, resolve_config
+    from roboevolve.scene.background.background_manager import load_background_config
+    from roboevolve.configs.task_runtime import task_runtime_profile
+    from omegaconf import OmegaConf
+
+    parser = build_parser()
+    baseline = vars(parser.parse_args([]))
+    for action in parser._actions:
+        action.default = argparse.SUPPRESS
+    parser._defaults.clear()
+    explicit = vars(parser.parse_args(argv))
+    program = explicit.pop("program", None)
+    baseline.pop("program")
+    if program is not None:
+        module, _, function = program.partition(":")
+        if not all(part.isidentifier() for part in module.split(".")) or not function.isidentifier():
+            parser.error("--program must be MODULE:FUNCTION")
+    path = explicit.pop("config", None) or DEFAULT_COLLECT_CONFIG
+    dotlist = explicit.pop("set", [])
+    dataset = explicit.pop("dataset", None)
+    background = explicit.pop("background", None)
+    groups = {"dataset@data": dataset} if dataset is not None else {}
+    if background is not None:
+        groups["background@background"] = "3dgs" if background in ("hdr", "3dgs") else background
+        groups["../../world/background@background"] = groups["background@background"]
+        explicit["background"] = {"mode": "hdr" if background == "hdr" else "3dgs"}
+    baseline.pop("config", None)
+    baseline.pop("set", None)
+    baseline.pop("dataset", None)
+    baseline.pop("background", None)
+    explicit = {key: str(value) if isinstance(value, Path) else value for key, value in explicit.items()}
+    config = compose_config(DEFAULT_COLLECT_CONFIG, base=baseline, group_overrides=groups)
+    if Path(path).resolve() != DEFAULT_COLLECT_CONFIG.resolve():
+        selected = compose_config(path, base=config, group_overrides=groups)
+    else:
+        task_name = OmegaConf.merge(config, explicit, OmegaConf.from_dotlist(dotlist)).get("task", None)
+        profile = task_runtime_profile(task_name)
+        selected = (compose_config(CONFIG_ROOT / "runtime" / f"{profile}.yml")
+                    if profile and not task_name.startswith(("autobio_", "demo.")) else {})
+    if "worlds" in selected:
+        runtime = {key: selected[key] for key in ("worlds", "plugin_manager") if key in selected}
+        selected = OmegaConf.merge(config, collection_options_from_runtime(
+            resolve_config(runtime), use_datasets=dataset is None))
+    resolved = resolve_config(selected or config, explicit, dotlist)
+    apply_collection_cadence(resolved)
+    background_source = resolved["background"]
+    resolved["background"] = load_background_config(resolved["background"])
+    if resolved["trajectory_dir"] is not None:
+        resolved["data"].update(enabled=True, path=resolved["trajectory_dir"])
+    args = argparse.Namespace(**resolved)
+    args.program = program
+    args.background_source = background_source
+    for name in ("planner_python", "trajectory_dir", "report"):
+        if getattr(args, name) is not None:
+            setattr(args, name, Path(getattr(args, name)))
+    args.resolved_config = resolved
+    return args
+
+
+def collection_options_from_runtime(config, *, use_datasets):
+    """Use a single Runtime world as a collection profile."""
+    world, = config["worlds"].values()
+    planner = world.get("plugins", {}).get("tool.planner", {})
+    options = {
+        **world.get("launch", {}),
+        **{key: world[key] for key in ("task", "seed", "episode_ids", "device", "task_options",
+                                      "session_options", "background", "sensor", "render") if key in world},
+        "num_envs": world["scene"]["num_envs"],
+        "env_spacing": world["scene"]["env_spacing"],
+        "planner_backend_options": planner.get("backend_options", {}),
+    }
+    if planner.get("backend"):
+        options["planner_backend"] = planner["backend"]
+    if planner.get("python"):
+        options["planner_python"] = planner["python"]
+    if use_datasets:
+        datasets = config.get("plugin_manager", {}).get("module_options", {}).get("plugin.dataset", {}).get("datasets")
+        if datasets:
+            for spec in datasets.values():
+                spec.get("options", {}).update(task="${task}")
+            options["data"] = {"datasets": datasets}
+    return options
+
+
+def apply_collection_cadence(config):
+    from roboevolve.configs.task_runtime import task_runtime_world
+
+    task = config.get("task")
+    world = task_runtime_world(task)
+    if world:
+        capture = config.setdefault("capture", {})
+        data = config.setdefault("data", {})
+        capture.update(physics_dt=world["sim"]["dt"], decimation=world["decimation"])
+        capture["render_on_step"] = world["render_on_step"]
+        data["every_n_steps"] = world["persistence"]["every_n_steps"]
+        rate = 1 / (capture["physics_dt"] * capture["decimation"] * data["every_n_steps"])
+        for spec in data.get("datasets", {}).values():
+            if spec["type"] == "lerobot":
+                spec.setdefault("options", {}).update(fps=round(rate))
+            elif spec["type"] == "hdf5":
+                spec.setdefault("options", {}).update(video_fps=rate)
+
+
+def camera_backend_selection(physics, renderer, fast):
+    if fast:
+        if physics not in (None, "physx") or renderer not in (None, "mujoco"):
+            raise ValueError("--fast requires --physics physx and --renderer mujoco")
+        return "physx", "mujoco"
+    return physics, renderer
+
+
+def configs_from_yaml(config, *, instance_id, sensor=None, background=None):
+    """Create RuntimeCfg/TaskCfg after YAML composition and CLI overrides."""
+    from task.base_task import TaskCfg
+    from roboevolve.runtime.runtime.runtime_manager import RuntimeCfg
+
+    from copy import deepcopy
+
+    values = deepcopy(dict(config))
+    apply_collection_cadence(values)
+    launch = {key: value for key, value in values.items()
+              if key not in {"resolved_config", "background_source", "data", "sensor", "background", "episode_ids"}}
+    launch = {key: str(value) if isinstance(value, Path) else value for key, value in launch.items()}
+    physics, renderer = camera_backend_selection(launch.get("physics"), launch.pop("renderer", None),
+                                               launch.pop("fast", False))
+    if physics is not None:
+        launch["physics"] = physics
+    backend_options = dict(values.get("planner_backend_options", {}))
+    backend_options["options"] = {
+        **dict(backend_options.get("options", {})),
+        **{name: values[key] for name, key in (("batch_size", "planner_batch_size"),
+            ("ik_batch_size", "planner_ik_batch_size")) if values.get(key) is not None},
+    }
+    planner = {"python": str(values["planner_python"]) if values.get("planner_python") else None,
+               "timeout": values.get("planner_timeout", 120.), "backend_options": backend_options}
+    if values.get("planner_backend"):
+        planner["backend"] = values["planner_backend"]
+    world = TaskCfg(instance_id=instance_id, task=values.get("task"), device=values.get("device") or "cuda:0",
+                    seed=values.get("seed", 1234), episode_ids=values.get("episode_ids"), launch=launch, task_options=dict(values.get("task_options", {})),
+                    session_options=dict(values.get("session_options", {})), debug=values.get("debug", False),
+                    layout_manager=dict(values.get("layout_manager", {})),
+                    sensor=sensor if sensor is not None else values.get("sensor", {}),
+                    background=background if background is not None else values.get("background_source", values.get("background")),
+                    task_config=values.get("task_config"), scene_id=values.get("scene_id"),
+                    random_task_assets=values.get("random_task_assets", False),
+                    plugins={"tool.planner": planner},
+                    extras={"env_spacing": values.get("env_spacing"), "placement": values.get("placement"), "capture": values.get("capture", {})})
+    world.scene["num_envs"] = values.get("num_envs", 1)
+    if values.get("env_spacing") is not None:
+        world.scene["env_spacing"] = values["env_spacing"]
+    if values.get("scheduling") is not None:
+        world.scheduling = values["scheduling"]
+    capture = values.get("capture", {})
+    if capture.get("physics_dt") is not None:
+        world.sim["dt"] = capture["physics_dt"]
+    if capture.get("decimation") is not None:
+        world.decimation = capture["decimation"]
+        world.sim["render_interval"] = capture["decimation"]
+    world.render = dict(values.get("render") or {"backend": "ovrtx"})
+    if renderer is not None:
+        if world.render.get("backend") == "ovrtx" and renderer != "ovrtx":
+            world.render = {}
+        world.render["backend"] = renderer
+    world.render_on_step = capture.get("render_on_step", True)
+    world.persistence = {
+        'keys': list(dict.fromkeys(key for spec in values.get('data', {}).get('datasets', {}).values()
+                                  for key in spec.get('keys', ()))),
+        'every_n_steps': values.get('data', {}).get('every_n_steps', 1),
+    }
+    runtime = RuntimeCfg()
+    # A resident collector can reuse the same RuntimeManager across task worlds.
+    # Keep world services shared so planner/plugin service instances survive
+    # world unload/reload within that manager.
+    runtime.runtime_manager.share_world_services = True
+    runtime.runtime_manager.device_capacity = max(1, int(values.get('runtime_capacity', 2)))
+    runtime.plugin_manager.module_options['plugin.dataset'] = {
+        'datasets': values.get('data', {}).get('datasets', {})}
+    runtime.observation_manager.transfer = dict(values.get("data", {}).get("transfer", {}))
+    return RuntimeCfg.from_config(runtime.to_config()), TaskCfg.from_config(world)
+
+
+def prepare_session(manager, instance_id, task_name, cfg, *, task_options=None,
+                    session_options=None, planner_options=None, sensor_config=None, background_config=None,
+                    env_spacing=None, task_config=None, scene_id=None,
+                    random_task_assets=False, physics_backend=None, configure_task=None,
+                    task_cfg=None, plugin_manager=None):
+    """Discover the task and register its declared dependencies after Kit startup."""
+    from task.registry import load_task, task_category
+    if task_config is None and task_category(task_name) == "laboratory":
+        task_config = "default"
+    task = load_task(task_name, **(task_options or {}))
+    plugins = plugin_manager if plugin_manager is not None else manager.plugin_manager
+    if task_cfg is not None:
+        from omegaconf import OmegaConf
+        from roboevolve.utils.config import config_values
+        from task.base_task import TaskCfg
+        overrides = config_values(task_cfg)
+        overrides.pop("policy_available_keys", None)
+        # Concrete tasks retain their tool/observation defaults unless the
+        # startup declaration overrides the base TaskCfg defaults.
+        defaults = config_values(TaskCfg())
+        for name in ("tools", "observation_keys", "scheduling"):
+            if overrides.get(name) == defaults[name]:
+                overrides.pop(name, None)
+        if overrides.get("decimation") is None:
+            overrides.pop("decimation", None)
+        task.cfg = OmegaConf.merge(task.cfg, overrides)
+    from plugin.randomizer.architecture import SceneRecipe
+    task.scene_selection = None
+    task.scene_recipe = SceneRecipe(task_name, dict(task_options or {}),
+        catalog=str(task_config) if task_config is not None else None,
+        scene_id=scene_id, random_task_assets=random_task_assets,
+        background=dict(background_config) if background_config is not None else None,
+        placement=config_values(task_cfg.extras.get('placement')) if task_cfg is not None and task_cfg.extras.get('placement') is not None else None,
+        capture=config_values(task_cfg.extras.get('capture', {})) if task_cfg is not None else {})
+    required = getattr(task.cfg, "physics", "physx")
+    if physics_backend is not None and required != "physx" and physics_backend != required:
+        raise ValueError(f"{task_name} requires --physics {required}; received {physics_backend}")
+    task.configure_world(cfg)
+    if task_cfg is not None:
+        from roboevolve.configs import decode_isaaclab_cfg
+        if task_cfg.sim:
+            cfg.sim = decode_isaaclab_cfg(config_values(task_cfg.sim), template=cfg.sim)
+        if task_cfg.decimation is not None:
+            cfg.decimation = task_cfg.decimation
+            if "render_interval" not in task_cfg.sim:
+                cfg.sim.render_interval = cfg.decimation
+        if hasattr(task.cfg, "physics_dt"):
+            task.cfg.physics_dt = float(cfg.sim.dt)
+        task.cfg.decimation = cfg.decimation
+    if env_spacing is not None:
+        import math
+        if not math.isfinite(env_spacing) or env_spacing <= 0:
+            raise ValueError("env_spacing must be a finite positive distance in meters")
+        cfg.scene.env_spacing = env_spacing
+    from script.collection_scene import configure_collection_scene
+    configure_collection_scene(task, cfg, sensor_config=sensor_config, background_config=background_config)
+    if configure_task is not None:
+        configure_task(task, cfg)
+    bound = []
+    def bind_session(world):
+        bound.append(task.create_session(world, **(session_options or {})))
+    task.env_builder.on_world_created = bind_session
+    task._explicit_env_spacing = env_spacing is not None
+    world = manager.create_world(instance_id, cfg, task, **(
+        {"world_id": task_cfg.world_id} if task_cfg is not None and task_cfg.world_id else {}))
+    if task.scene_selection is not None:
+        task.scene_selection['env_spacing'] = cfg.scene.env_spacing
+        task.scene_selection['actors'] = {actor.name: [str(p) for p in actor.resource_paths]
+                                         for actor in task.actor_cfgs if actor.resource_paths}
+    task.register_check(plugins, world_id=world.world_id, env_nums=cfg.scene.num_envs)
+    session = bound[0]
+    task.bind_observations(session, world)
+    if session.world_id != world.world_id or not session.observation_keys:
+        raise ValueError("Task Session must select its World and explicit observation fields")
+    from omegaconf import OmegaConf
+    module_cfg = OmegaConf.merge(getattr(task.cfg, "plugins", {}),
+        {"tool.planner": dict(planner_options)} if planner_options is not None else {})
+    plugins.load_modules(task.cfg.tools, cfg=module_cfg)
+    if task_cfg is not None:
+        plugins.load_modules(tuple(module_cfg), cfg=module_cfg)
+    return task, session
+
+
+def check_step_callback(manager, instance_id, *, plugin_manager=None):
+    """Application-owned check progression after each published simulation state."""
+    from plugin.check import CheckManager
+    from roboevolve.interface import Reset, Wait
+
+    plugins = plugin_manager if plugin_manager is not None else manager.plugin_manager
+    checks = CheckManager.load(plugins)
+    world = manager.runtimes[instance_id].world
+
+    def step_checks(command):
+        if world.world_id not in checks.world_ids:
+            return
+        # A reset publishes a new world revision without advancing other environments.
+        args = {"world_id": world.world_id}
+        if isinstance(command, Reset):
+            selected = command.selected_env_ids
+            if selected == ():
+                return
+            args["env_ids"] = selected
+        observations = manager.observation_manager
+        observation = observations.create_observation(world_ids=(world.world_id,))
+        observation = observations.restricted_observation(
+            world_id=world.world_id, consumer="check", observation=observation)
+        observation = observation.with_metadata({
+            "world_id": world.world_id, "revision": observations.revision(world.world_id),
+            "physics_step": world.state.physics_step_count})
+        # The application samples final scores on physical settling ticks only.
+        operation = "check.finish_step" if isinstance(command, Wait) and command.physical else "check.step"
+        plugins.invoke(operation, args, observation)
+
+    return step_checks
+
+
+def observe_scene(session, *, steps=30):
+    """Advance the scene and its checks without issuing actions."""
+    session.scene.wait(steps=steps)
+
+
+def execute_session(manager, instance_id, task, session, *, on_frame=None, allowed_interactions=None,
+                    program=None, stop_event=None, batch=False, scheduled=None, on_suspended=None, on_idle=None,
+                    on_state=None, terminate_failed_envs=False, on_env_failed=None, result_context=None,
+                    plugin_manager=None, shuffle=False, lazy_observations=False):
+    """Own the interpreter and Session worker; Kit consumes commands on this thread."""
+    from roboevolve.runtime.session import SessionInterpreter
+    from plugin.skill.debug_frames import FrameRenderer
+
+    from plugin.randomizer import RandomPose
+    plugins = plugin_manager if plugin_manager is not None else manager.plugin_manager
+    interpreter = SessionInterpreter(plugins, placement_types=(RandomPose,))
+    if scheduled is None and program is None:
+        scheduled = True
+    frames = FrameRenderer(on_state if on_state is not None else check_step_callback(manager, instance_id, plugin_manager=plugins))
+    observation = manager.open_commands(instance_id,
+                                        observation_keys=session.observation_patterns or session.observation_keys,
+                                        on_frame=on_frame, allowed_interactions=allowed_interactions,
+                                        on_draw_frames=frames, on_idle=on_idle,
+                                        on_state=frames.state_changed,
+                                        **({"lazy_observations": True} if lazy_observations else {}))
+    completed = Future()
+
+    def interpret_session():
+        try:
+            completed.set_result(interpreter.execute(
+                session, observation=observation,
+                submit=partial(manager.submit, instance_id=instance_id),
+                initialize=partial(task.execute_reset_session, shuffle=True) if shuffle else task.execute_reset_session,
+                program=observe_scene if program is None else program,
+                batch=batch and program is not None,
+                scheduled=scheduled, on_suspended=on_suspended,
+                terminate_failed_envs=terminate_failed_envs, on_env_failed=on_env_failed))
+        except BaseException as exc:
+            completed.set_exception(exc)
+        finally:
+            manager.close_commands(instance_id)
+
+    worker = Thread(target=interpret_session, name="session-interpreter", daemon=True)
+    worker.start()
+    try:
+        manager.serve_commands(instance_id)
+        result = completed.result()
+        if result_context is not None:
+            result_context.update(result)
+        return result
+    except BaseException as exc:
+        # Snapshot the scheduler itself: native WorldBatchError can wrap the
+        # original signal before the worker has unwound or annotated it.
+        context = (interpreter.scheduler.snapshot(interrupted=True)
+                   if interpreter.scheduler is not None else interpreter.session_result)
+        exc.session_result = context
+        if result_context is not None:
+            result_context.update(context)
+        raise
+    finally:
+        if stop_event is not None:
+            stop_event.set()
+        manager.close_commands(instance_id)
+        worker.join(timeout=1.)
+
+
+def episode_outcomes(rows, session, *, result=None, checks=None, error=None, cancelled=False, checks_available=True):
+    """Associate final task results with saved identities, not batch positions."""
+    result, checks = result or {}, checks or {}
+    positions = {env: index for index, env in enumerate(session.env_ids)}
+    outcomes = []
+    for row in rows:
+        if row["world_id"] != session.world_id or row["env_id"] not in positions:
+            continue
+        index = positions[row["env_id"]]
+        env = row["env_id"]
+        states, errors = result.get("env_states", {}), result.get("env_errors", {})
+        fallback = "incomplete" if error is not None or cancelled else result.get("status", "incomplete")
+        state = states.get(env, states.get(str(env), fallback))
+        env_error = errors.get(env, errors.get(str(env)))
+        passed = checks_available and all(bool(check.success[index]) for check in checks.values())
+        success = env_error is None and state == "completed" and passed
+        if env_error is not None or state in ("failed", "error"):
+            outcome = "error"
+        elif state == "completed":
+            outcome = "success" if success else "failed" if checks_available else "unknown"
+        elif state == "suspended":
+            outcome = "suspended"
+        elif cancelled:
+            outcome = "cancelled"
+        elif error is not None or state == "interrupted":
+            outcome = "interrupted"
+        else:
+            outcome = state
+        label = {**row, "success": success, "outcome": outcome, "session_state": state,
+                 "checks": {name: {"state": check.task_state[index], "success": bool(check.success[index]),
+                                   "progress": float(check.progress[index])}
+                            for name, check in checks.items()}}
+        if outcome == "error":
+            label["error"] = env_error.get("message", str(env_error)) if isinstance(env_error, dict) else str(env_error or error or "Environment failed")
+        elif outcome in ("interrupted", "cancelled") and error is not None:
+            label["interruption_reason"] = error
+        outcomes.append(label)
+    return outcomes
+
+
+def run(args, *, owner=None):
+    from script.session_recording import SessionRecording
+    recorder = SessionRecording(args.trajectory_dir or args.data['path'],
+                                max_pending=args.data.get('max_pending', 4))
+    try:
+        with recorder.logging():
+            try:
+                return _run(args, recorder, owner=owner)
+            except BaseException as exc:
+                import traceback
+                traceback.print_exc()
+                recorder.metadata.setdefault('error', str(exc))
+                recorder.metadata['status'] = 'cancelled' if isinstance(exc, KeyboardInterrupt) else 'error'
+                recorder.write_metadata()
+                raise
+    finally:
+        recorder.close()
+
+
+def _run(args, recorder, *, owner=None):
+    from plugin.perception.perception_manager import PerceptionManager
+    from roboevolve.runtime import RuntimeManager, RuntimeCancelled
+    from script.collect_data import configs_from_yaml
+    from roboevolve.utils.config import config_values
+
+    instance_id = getattr(args, "resolved_config", vars(args)).get("runtime_instance_id", "collector")
+    runtime_cfg, world_cfg = configs_from_yaml(getattr(args, "resolved_config", vars(args)), instance_id=instance_id)
+    world_cfg.persistence.every_n_steps = args.data['every_n_steps']
+    recorder.configure(runtime_cfg, {'collector': world_cfg})
+    owns_owner = owner is None
+    owner = owner if owner is not None else RuntimeManager(cfg=runtime_cfg, perception_manager=PerceptionManager())
+    manager = owner
+    save_data = False
+    result, checks = None, {}
+    result_context, failed_episodes = {}, {}
+    failed_envs = set()
+    task, session = None, None
+    history = []
+    report = {"task": args.task, "success": False, "num_envs": args.num_envs}
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def terminate(signum, frame):
+        # Use the existing interruption/finalization path instead of the OS's
+        # default immediate exit, which leaves MP4 containers without an index.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        report.update(cancelled=True, error="SIGTERM")
+        raise KeyboardInterrupt("SIGTERM")
+
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        world_cfg.instance_id = instance_id
+        manager = (owner.launch_world(world_cfg) if owns_owner else
+                   owner.launch_world(world_cfg, reuse_runtime=True))
+        session = (manager.sessions[instance_id] if hasattr(manager, "sessions")
+                  else manager.application.session)
+        task = getattr(session, "task", getattr(getattr(manager, "application", None), "task", None))
+        world = manager.runtimes[instance_id].world
+        cfg = world.cfg
+        capture = args.resolved_config.get("capture", {})
+        command_options = {}
+        if capture.get('allowed_interactions') is not None:
+            from roboevolve import interface
+            names = capture['allowed_interactions']
+            if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+                raise ValueError('capture.allowed_interactions must list Interaction class names')
+            allowed = tuple(getattr(interface, name) for name in names)
+            if not all(isinstance(cls, type) and issubclass(cls, interface.Interaction) for cls in allowed):
+                raise ValueError('Capture permissions must name Interaction classes')
+            command_options['allowed_interactions'] = allowed
+        if args.scheduling is not None:
+            session.scheduling = args.scheduling
+        report["env_spacing"] = cfg.scene.env_spacing
+        if hasattr(task, "episode_ids"):
+            report["layout_episode_ids"] = list(task.episode_ids)
+        if task.scene_selection is not None:
+            report["scene_selection"] = task.scene_selection
+        # Load user code only after the simulator has initialized its bindings.
+        program = observe_scene
+        if args.program:
+            module, function = args.program.split(":")
+            program = partial(getattr(import_module(module), function), task)
+        arguments = signature(program).bind(session, **session.arguments)
+        arguments.apply_defaults()
+        if args.data["enabled"]:
+            import carb
+            import torch
+            config = dict(args.resolved_config)
+            config["scheduling"] = session.scheduling
+            if task.scene_selection is not None:
+                config["scene_selection"] = task.scene_selection
+            config["effective"] = {
+                "world_id": session.world_id,
+                "env_spacing": cfg.scene.env_spacing,
+                "control_dt": float(world.cfg.sim.dt) * int(world.cfg.decimation),
+                "device": str(world.device),
+                "physics_backend": type(world.cfg.sim.physics).__module__ + "." + type(world.cfg.sim.physics).__name__,
+                "rtx_settings": {key: carb.settings.get_settings().get(key) for key in (
+                    "/rtx/rendermode", "/rtx/post/aa/op", "/rtx/post/dlss/execMode",
+                    "/rtx/directLighting/sampledLighting/samplesPerPixel", "/rtx-transient/dldenoiser/enabled")},
+                "session_observation_keys": list(session.observation_keys),
+                "session_arguments": {key: value for key, value in arguments.arguments.items() if value is not session},
+                "task": config_values(task.cfg),
+            }
+            from plugin.dataset.common.loading import dataset_class
+            import math
+            from copy import deepcopy
+            specs = deepcopy(config['data']['datasets'])
+            for spec in specs.values():
+                spec['options'] = dataset_class(spec['type']).resolve_options(spec.get('options', {}))
+                if 'directory' in spec['options']:
+                    spec['options']['directory'] = '.'
+                if 'video_fps' in spec['options']:
+                    spec['options']['video_fps'] = 1 / (config['effective']['control_dt'] * world_cfg.persistence.every_n_steps)
+                if 'fps' in spec['options']:
+                    rate = 1 / (config['effective']['control_dt'] * world_cfg.persistence.every_n_steps)
+                    fps = spec['options']['fps'] or round(rate)
+                    if not math.isclose(fps, rate, rel_tol=1e-6):
+                        raise ValueError('Dataset fps must match WorldCfg persistence cadence')
+                    spec['options']['fps'] = fps
+            runtime_cfg.plugin_manager.module_options['plugin.dataset'] = {'datasets': specs}
+            # Configuration is runtime data; only this script owns persistence.
+            owner.cfg.plugin_manager.module_options['plugin.dataset'] = {'datasets': specs}
+            actual_world = getattr(owner, 'world_configs', {}).get(instance_id, world_cfg)
+            actual_world.persistence = world_cfg.persistence
+            recorder.configure(runtime_cfg, {'collector': actual_world})
+            recorder.prepare(available_keys={'collector': manager.observation_manager.available_keys(world_ids=(session.world_id,))},
+                             dataset_specs=specs,
+                             control_dt={'collector': config['effective']['control_dt']})
+            actual_world.persistence = recorder.worlds['collector']['persistence']
+            if hasattr(owner, 'configuration_snapshot'):
+                recorder.sync(owner)
+            save_data = True
+            observation = manager.observation_manager.create_observation(world_ids=(session.world_id,))
+            recording_mask = torch.ones(cfg.scene.num_envs, dtype=torch.bool)
+            recorded_episodes = torch.full((cfg.scene.num_envs,), -1, dtype=torch.long)
+            successful = torch.zeros_like(recording_mask)
+            checked_envs = torch.as_tensor(session.env_ids, dtype=torch.long)
+        rows = manager.observation_manager.frame_metadata(world_ids=(session.world_id,))["rows"]
+
+        def fail_episode(env, context):
+            failed_envs.add(env)
+            failure = context["failures"].get(env)
+            detail = {**context["env_context"][env],
+                      "planning_failures": list(failure.failures) if failure is not None else []}
+            error = context.get("env_errors", {}).get(env)
+            if error is not None:
+                detail["error"] = error
+            if task.check is not None:
+                checked = manager.plugin_manager.invoke("check.result", {
+                    "world_id": session.world_id, "env_ids": session.env_ids, "name": task.check.name})
+                detail["task_stage"] = checked.task_state[session.env_ids.index(env)]
+            for row in rows:
+                if row["env_id"] == env:
+                    label = {**row, "success": False, "outcome": "failed", "session_state": "failed",
+                             "failure": detail}
+                    failed_episodes[(row["world_id"], env, row["episode_id"])] = label
+                    if save_data:
+                        recorder.record_outcomes([label])
+
+        def record(label):
+            nonlocal rows
+            # Kit callbacks can catch the signal's exception; cancel again at
+            # the collector boundary before accepting another published frame.
+            if report.get("cancelled"):
+                raise KeyboardInterrupt(report["error"])
+            # Manager/Runtime invoke this on the native owner thread after publication.
+            history.append(label)
+            if save_data:
+                metadata = manager.observation_manager.frame_metadata(world_ids=(session.world_id,))
+                rows = metadata["rows"]
+                env_ids = torch.tensor(tuple(map(itemgetter("env_id"), rows)), dtype=torch.long)
+                episodes = torch.tensor(tuple(map(itemgetter("episode_id"), rows)), dtype=torch.long)
+                active = (recording_mask[env_ids] | recorded_episodes[env_ids].ne(episodes))
+                active &= ~torch.isin(env_ids, torch.tensor(tuple(failed_envs), dtype=torch.long))
+                if task.check is not None:
+                    checked = manager.plugin_manager.invoke("check.result", {
+                        "world_id": session.world_id, "env_ids": session.env_ids, "name": task.check.name})
+                    successful[checked_envs] = (torch.as_tensor(checked.success, dtype=torch.bool, device="cpu")
+                                              & torch.as_tensor(checked.terminated, dtype=torch.bool, device="cpu"))
+                if hasattr(owner, 'configuration_snapshot'):
+                    recorder.sync(owner)
+                recorder.progress(checks=({task.check.name: asdict(checked)} if task.check is not None else {}),
+                                  rows=rows, states=metadata['worlds'], check_env_ids=session.env_ids)
+                # Keep the first terminal-success frame, including off-cadence
+                # success, without adding extra frames to its unfinished peers.
+                sample_due = (len(history)-1) % args.data["every_n_steps"] == 0
+                through_completion = getattr(args, "record_through_completion", False)
+                save_mask = active & (sample_due | (successful[env_ids] & (not through_completion)))
+                recording_mask[env_ids] = active if through_completion else active & ~successful[env_ids]
+                recorded_episodes[env_ids] = episodes
+                if not save_mask.any():
+                    return
+                metadata["rows"] = list(compress(rows, save_mask.tolist()))
+                if hasattr(task, "instruction"):
+                    metadata["rows"] = [{**row, "instruction": task.instruction(row["env_id"])}
+                                        for row in metadata["rows"]]
+                if hasattr(task, "episode_ids"):
+                    metadata["rows"] = [{**row, "layout_episode_id": task.episode_ids[row["env_id"]]}
+                                        for row in metadata["rows"]]
+                recorder.save(observation, metadata={**metadata, 'label': label},
+                              bindings={session.world_id: 'collector'})
+                if not through_completion:
+                    completed = [{**row, 'success': True, 'outcome': 'success', 'session_state': 'completed'}
+                                 for row in metadata['rows'] if successful[row['env_id']]]
+                    if completed:
+                        # Include the terminal frame before sealing its media.
+                        recorder.record_outcomes(completed)
+
+        execution_options = dict(
+            on_frame=record,
+            program=program,
+            scheduled=True,
+            terminate_failed_envs=True,
+            on_env_failed=fail_episode,
+            result_context=result_context,
+            **command_options,
+        )
+        result = manager.execute_world(instance_id, **execution_options)
+        completed = result.get("status") == "completed"
+        check = task.check
+        checks = {} if check is None else {
+            check.name: manager.plugin_manager.invoke("check.result", {
+                "world_id": session.world_id, "env_ids": session.env_ids, "name": check.name})}
+        task_success = all(all(value.success) for value in checks.values()) if checks else completed
+        report.update(success=completed and task_success and not failed_envs, session_completed=completed, task_success=task_success,
+                      checks={name: asdict(value) for name, value in checks.items()}, steps=result["steps"],
+                      env_states=result.get("env_states", {}),
+                      planning_failures={str(env): list(failure.failures)
+                          for env, failure in result.get('failures', {}).items()})
+        if args.report:
+            from roboevolve.observation.utils.storage import is_storable_key
+            # Camera buffers belong in the dataset. Keep the numerical state
+            # and camera calibration fields in the report.
+            camera_buffers = {
+                f"sensor/{name}/{field}"
+                for name, sensor in world.sensor_manager.items()
+                for field in (getattr(sensor.cfg, "data_types", None) or ())
+                if field != "raw_intrinsic_matrices"
+            }
+            report_keys = tuple(key for key in session.observation_keys
+                                if key not in camera_buffers and is_storable_key(key))
+            report["final_observation"] = {
+                key: value.cpu().tolist()
+                for key, value in result["observation"].read_many(report_keys).items()
+            }
+        print(f"[collect-data] task={args.task} {result.get('status', 'completed')} {result['steps']} calls", flush=True)
+    except RuntimeCancelled as exc:
+        report.update(cancelled=True, error=str(exc))
+        print(f"[collect-data] cancelled: {exc}", flush=True)
+    except KeyboardInterrupt as exc:
+        report.update(cancelled=True, error=str(exc) or "KeyboardInterrupt")
+        print(f"[collect-data] cancelled: {report['error']}; finalizing saved data", flush=True)
+        raise
+    except Exception as exc:
+        report.setdefault("error", str(exc))
+        raise
+    finally:
+        # A second TERM (or one arriving during normal finalization) must not
+        # interrupt the writer queue, MP4 trailer, or report. SIGKILL still can.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            try:
+                # A failed interpreter has no normal return. Read the last
+                # published checks without advancing their state machines.
+                if session is not None and task.check is not None and not checks:
+                    try:
+                        name = task.check.name
+                        checks = {name: manager.plugin_manager.invoke("check.result", {
+                            "world_id": session.world_id, "env_ids": session.env_ids, "name": name})}
+                    except Exception as exc:
+                        report["check_error"] = str(exc)
+                report["checks"] = {name: asdict(value) for name, value in checks.items()}
+                result = result or result_context
+                if result:
+                    report.update(steps=result["steps"], env_states=result.get("env_states", {}),
+                        env_states_before_error=result.get("env_states_before_error", {}),
+                        env_context=result.get("env_context", {}),
+                        error_env_ids=result.get("error_env_ids", ()), env_errors=result.get("env_errors", {}),
+                        planning_failures={str(env): list(failure.failures)
+                            for env, failure in result.get("failures", {}).items()})
+                if save_data:
+                    rows = manager.observation_manager.frame_metadata(world_ids=(session.world_id,))["rows"]
+                    report["episodes"] = episode_outcomes(rows, session, result=result, checks=checks,
+                        error=report.get("error"), cancelled=report.get("cancelled", False),
+                        checks_available="check_error" not in report)
+                    report["episodes"] = [
+                        {**row, **failed_episodes.get((row["world_id"], row["env_id"], row["episode_id"]), {})}
+                        for row in report["episodes"]]
+                if hasattr(owner, 'configuration_snapshot'):
+                    recorder.sync(owner)
+                recorder.finish(report)
+            except Exception as exc:
+                report.update(success=False, export_error=str(exc))
+                recorder.metadata.update(status='error', export_error=str(exc))
+                recorder.write_metadata()
+                raise
+            finally:
+                if args.report:
+                    args.report.parent.mkdir(parents=True, exist_ok=True)
+                    report["history"] = history
+                    args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2))
+        finally:
+            try:
+                try:
+                    recorder.capture_service_logs(owner)
+                finally:
+                    if owns_owner:
+                        owner.close()
+                    elif instance_id in owner.runtimes:
+                        owner.unload_world(instance_id)
+            finally:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+
+
+def main():
+    args = parse_collection_args()
+    for name in ("num_envs", "planner_timeout", "planner_batch_size", "planner_ik_batch_size"):
+        if getattr(args, name) is not None and getattr(args, name) <= 0:
+            raise ValueError(f"{name} must be positive")
+    if args.headless:
+        if args.visualizer not in (None, "none", []):
+            raise ValueError("--headless cannot be combined with a GUI visualizer")
+        args.visualizer = "none"
+    elif args.visualizer is None:
+        args.visualizer = "kit"
+    if args.debug:
+        if args.headless or "kit" not in args.visualizer:
+            raise ValueError("debugging requires the kit visualizer")
+    args.resolved_config["visualizer"] = args.visualizer
+    run(args)
+
+
+if __name__ == "__main__":
+    main()

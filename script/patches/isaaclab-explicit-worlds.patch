@@ -1,0 +1,23 @@
+--- a/source/isaaclab/isaaclab/cloner/replicate_session.py
++++ b/source/isaaclab/isaaclab/cloner/replicate_session.py
+@@ -24,6 +24,9 @@
+ from .cloner_cfg import DEFAULT_ENV_TEMPLATE, CloneCfg, InclusionSet, expand_env_regex_ns
+ from .cloner_strategies import sequential
+ from .usd import UsdReplicateContext
++
++
++SUPPORTS_EXPLICIT_WORLD_STRATEGY = True
+
+
+ def num_spawn_variants(spawn_cfg: Any) -> int:
+@@ -249,6 +252,10 @@
+             shared.extend(indices)
+         else:
+             groups.append(indices)
++    if world_prototypes is None and hasattr(clone_strategy, "world_prototypes"):
++        # Only the native planner knows which declarations actually own a group.
++        # Keep shared roots and non-spawning sensor views out of the assignment.
++        world_prototypes = clone_strategy.world_prototypes(asset_prototypes, groups, num_clones)
+     worlds = tuple(itertools.product(*groups)) if world_prototypes is None else world_prototypes
+     positions = grid_transforms(num_clones, env_spacing)[0] if positions is None else positions
+     options = dict(weights=weights, shared_assets=shared, clone_strategy=clone_strategy, env_template=env_template)

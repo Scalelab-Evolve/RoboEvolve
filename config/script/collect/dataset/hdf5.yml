@@ -1,0 +1,4 @@
+defaults:
+  - ../data.yml
+  - ../../../plugin/dataset/hdf5.yml
+  - _self_

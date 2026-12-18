@@ -1,0 +1,19 @@
+name: evolve-gsplat
+channels:
+  - nvidia
+  - conda-forge
+dependencies:
+  # Standalone renderer; the simulation remains on isaac61 / Python 3.12.
+  - python=3.10
+  - pip
+  - cuda-nvcc=12.8
+  - cuda-cudart-dev=12.8
+  - gcc_linux-64=11
+  - gxx_linux-64=11
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu128
+      - torch==2.7.0+cu128
+      - gsplat==1.5.3
+      - numpy>=1.26,<3
+      - scipy>=1.11,<2
+      - ninja>=1.11

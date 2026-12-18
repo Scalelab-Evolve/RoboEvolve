@@ -1,0 +1,28 @@
+defaults:
+  - ../world@worlds.supermarket: aloha_scene
+  - "../plugin/dataset@plugin_manager.module_options[plugin.dataset]": lerobo
+  - _self_
+
+runtime_manager:
+  use_ray: false
+  device_capacity: 1
+
+worlds:
+  supermarket:
+    task: kitchen.A_get_drink
+    scene:
+      num_envs: 1
+      env_spacing: 18.0
+    launch:
+      camera_name: review_camera
+
+plugin_manager:
+  module_options:
+    plugin.dataset:
+      datasets:
+        frames:
+          keys: ${worlds.supermarket.persistence.keys}
+          options:
+            task: ${worlds.supermarket.task}
+            robot_type: aloha-agilex-mobile
+            fps: 30

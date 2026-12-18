@@ -1,0 +1,8 @@
+# plugin.dataset registration configuration; mount under module_options or merge into collector data.
+datasets:
+  frames:
+    type: base
+    keys: ["robot/*", "actor/*", "sensor/*"]
+    options:
+      compression: zstd  # none | zstd
+      level: 3

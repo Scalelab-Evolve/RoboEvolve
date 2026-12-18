@@ -1,0 +1,14 @@
+# World-wide RTX settings; applied before native renderer initialization.
+antialiasing_mode: DLSS
+dlss_mode: 2 # Quality: 0=Performance, 1=Balanced, 2=Quality, 3=Auto.
+samples_per_pixel: 4
+enable_dl_denoiser: true
+enable_dlssg: false
+enable_reflections: true
+enable_global_illumination: true
+enable_shadows: true
+enable_ambient_occlusion: true
+# Mild quality/performance tradeoff; retain reflections, GI and denoising.
+max_bounces: 3
+carb_settings:
+  /rtx/post/motionblur/enabled: false

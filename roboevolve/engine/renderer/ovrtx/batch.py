@@ -1,0 +1,83 @@
+"""Group cameras and configure OVRTX products without modifying calibration."""
+
+import math
+
+
+def grid(count):
+    cols = math.ceil(math.sqrt(count))
+    return (count + cols - 1) // cols, cols
+
+
+def groups(keys, mode):
+    if mode not in ("auto", "all", "separate"):
+        raise ValueError("batch must be auto, all or separate")
+    batches = {}
+    for index, key in enumerate(keys):
+        batches.setdefault(index if mode == "separate" else key, []).append(index)
+    if mode == "all" and len(batches) > 1:
+        raise ValueError(
+            "One OVRTX product requires matching resolution, projection and intrinsics"
+        )
+    return list(batches.values())
+
+
+def configure_product(prim, quality):
+    """Apply the same real-time profile in Runtime and standalone benchmarks."""
+    from pxr import Sdf
+
+    for api in [
+        "OmniRtxSettingsCommonAPI_1",
+        "OmniRtxSettingsRtAPI_1",
+        "OmniRtxSettingsRtAdvancedAPI_1",
+        "OmniRtxDebugSettingsAPI_1",
+        "OmniRtxPostDebugSettingsAPI_1",
+    ]:
+        prim.AddAppliedSchema(api)
+    for attr, ty, v in [
+        ("rendermode", "Token", "Real-Time Path-Tracing"),
+        ("post:dlss:execMode", "Token", "quality" if quality else "performance"),
+        ("post:aa:op", "Token", "dlss"),
+        ("rt:directLighting:samples", "UInt", 2 if quality else 1),
+        ("rt:reflections:enabled", "Bool", quality),
+        ("rt:refractions:enabled", "Bool", quality),
+    ]:
+        prim.CreateAttribute(
+            "omni:rtx:" + attr, getattr(Sdf.ValueTypeNames, ty), custom=False
+        ).Set(v)
+    prim.CreateAttribute(
+        "omni:rtx:rt:ecoMode:enabled", Sdf.ValueTypeNames.Bool, custom=False
+    ).Set(False)
+
+
+def shared_images(fd, cameras, *, create=False):
+    """Map one CPU slot for synchronous captures, with RGB aliasing RGBA."""
+    import mmap
+    import os
+    import numpy as np
+
+    layouts = []
+    size = 0
+    for _, (width, height, _), keys in cameras:
+        layout = {}
+        for key in keys:
+            if key == "rgb" and "rgba" in keys:
+                continue
+            channels = {"rgb": 3, "rgba": 4}.get(key, 1)
+            dtype = np.dtype("uint8" if channels > 1 else "float32")
+            size = (size + 63) // 64 * 64
+            layout[key] = ((height, width, channels), dtype, size)
+            size += width * height * channels * dtype.itemsize
+        layouts.append(layout)
+    if create:
+        os.ftruncate(fd, size)
+    with_fd = mmap.mmap(fd, size)
+    images = []
+    for layout, (_, _, keys) in zip(layouts, cameras, strict=True):
+        buffers = {
+            key: np.ndarray(shape, dtype, buffer=with_fd, offset=offset)
+            for key, (shape, dtype, offset) in layout.items()
+        }
+        if "rgb" in keys and "rgba" in keys:
+            buffers["rgb"] = buffers["rgba"][:, :, :3]
+        images.append(buffers)
+    return images

@@ -1,0 +1,9 @@
+# One pool per runtime. Workers alternate frames and keep their own DLSS history.
+backend: ovrtx
+engines: 2
+# auto groups cameras with matching resolution and intrinsics per sample.
+# all requires one compatible group. separate creates one product per camera.
+batch: auto
+# false uses DLSS Performance, one direct-light sample, no reflections or refractions.
+# true uses DLSS Quality, two direct-light samples, reflections and refractions.
+quality: true

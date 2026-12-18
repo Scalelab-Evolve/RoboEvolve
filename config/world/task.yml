@@ -1,0 +1,19 @@
+# TaskCfg extends WorldCfg with task, sensor and task_config fields.
+defaults:
+  - sensor@sensor.camera: camera
+  - background@background: 3dgs
+  - "../plugin/tool/planner@plugins[tool.planner]": default
+  - render@render: ovrtx
+  - _self_
+task: kitchen.A_get_drink
+device: cuda:0
+seed: 1234
+scene:
+  num_envs: 2
+  env_spacing: 2.0
+launch:
+  headless: true
+  physics: physx
+  enable_cameras: true
+background:
+  mode: hdr

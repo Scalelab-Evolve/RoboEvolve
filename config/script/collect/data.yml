@@ -1,0 +1,11 @@
+# Mounted under `data` by default.yml; do not add another `data:` wrapper.
+robot: true
+enabled: true
+path: data/${task}/seed_${seed}
+every_n_steps: 15
+max_pending: 4
+transfer:
+  codec: none  # none | nvcomp_zstd
+  min_bytes: 262144
+  min_savings: 0.05
+  level: 1

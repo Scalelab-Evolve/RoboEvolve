@@ -1,0 +1,6 @@
+# IsaacLab 961760b uv.lock; Linux x86_64 / CPython 3.12.
+# Use --no-deps --require-hashes --target; preserve the existing SDK environment.
+newton==1.6.1 --hash=sha256:0dbabb85228eeac9f2750347a3f4ce502ad41a9bf19d43f55c6c8e4458b7e318
+newton-usd-schemas==0.5.0 --hash=sha256:edb559522474855fc03e6f395e0702b11074a13fe1c2ed9cce63fbb06516b342
+mujoco==3.12.0 --hash=sha256:7ec16ce408871a0a9157cc556958ab66cd34db9fc1dccd3ef07717170163a4e0
+mujoco-warp==3.12.0 --hash=sha256:a0d5d5df854dbf49727cbe2463f8b1c44117cc979cf17ae91d81f291ae0a3b62

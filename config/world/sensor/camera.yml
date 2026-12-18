@@ -1,0 +1,13 @@
+# Mounted at sensor.camera. Applied before native sensor creation.
+width: 640
+height: 480
+third_view:
+  enabled: true
+  # Env coordinates: robot is at y=-0.75 and faces +Y.
+  eye: [-1.25, 0.7, 1.7]
+  target: [0.0, -0.4, 0.85]
+  vertical_fov: 40.0
+# Used automatically when background.3dgs.enabled is true.
+mix_3dgs:
+  renderer:
+    python_executable: null  # Or CAMERA_MIX_3DGS_PYTHON; requires gsplat.

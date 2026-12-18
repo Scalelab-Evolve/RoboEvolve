@@ -1,0 +1,20 @@
+defaults:
+  - supermarket.yml
+  - dataset@data: supermarket
+  - _self_
+
+task_options:
+  include_sensors: true
+camera_name: review_camera
+enable_cameras: true
+record_through_completion: true
+sensor:
+  camera:
+    third_view:
+      enabled: false
+data:
+  datasets:
+    frames:
+      options:
+        video: false
+        compression: lzf

@@ -1,0 +1,23 @@
+AGENTS.md
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.cache/
+.venv/
+.env
+.vscode/
+/build/
+/dist/
+/runs/
+/assets
+/data/
+/RoboEvolve_data/
+.roboevolve/
+/MUJOCO_LOG.TXT
+tests/
+test/
+
+# Local task controllers
+/task/supermarket/expert/

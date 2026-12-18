@@ -1,0 +1,18 @@
+defaults: [task.yml, _self_]
+
+task_options:
+  include_sensors: true
+scene:
+  num_envs: 1
+sim:
+  dt: 0.016666666666666666  # 60 Hz physics
+  render_interval: ${..decimation}
+decimation: 2              # 30 Hz control and rendering
+render_on_step: true
+sensor:
+  camera:
+    third_view:
+      enabled: false
+persistence:
+  keys: ["robot/robot/qpos", "robot/robot/target_qpos", "sensor/*/rgb"]
+  every_n_steps: 1

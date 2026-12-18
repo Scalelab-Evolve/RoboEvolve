@@ -1,0 +1,8 @@
+defaults:
+  - ../data.yml
+  - ../../../plugin/dataset/lerobo.yml
+  - _self_
+datasets:
+  frames:
+    options:
+      task: ${task}

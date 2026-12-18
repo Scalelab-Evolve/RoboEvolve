@@ -1,0 +1,18 @@
+defaults: [base.yml, _self_]
+
+datasets:
+  frames:
+    type: hdf5
+    options:
+      directory: ..  # Save data/, video/ and metadata.json directly under data.path.
+      compression: lzf
+      level: 4
+      shuffle: true
+      buffer_frames: 16
+      buffer_mb: 64
+      video: true
+      video_fps: null  # Derived from control_dt * every_n_steps, including fractional rates.
+      video_columns: 2
+      video_order: [sensor/head_camera/rgb, sensor/wrist_camera/rgb, sensor/left_camera/rgb, sensor/right_camera/rgb, sensor/third_view_camera/rgb]
+      video_crf: 20
+      video_workers: 4

@@ -1,0 +1,16 @@
+defaults:
+  - supermarket_four_view.yml
+  - dataset@data: lerobo
+  - _self_
+
+task: kitchen.C_get_dated_product
+data:
+  datasets:
+    frames:
+      keys:
+        - robot/robot/qpos
+        - robot/robot/target_qpos
+        - sensor/head_camera/rgb
+        - sensor/left_camera/rgb
+        - sensor/right_camera/rgb
+        - sensor/review_camera/rgb

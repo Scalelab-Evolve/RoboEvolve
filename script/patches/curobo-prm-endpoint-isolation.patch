@@ -1,0 +1,33 @@
+--- a/curobo/_src/graph_planner/graph_planner_prm.py
++++ b/curobo/_src/graph_planner/graph_planner_prm.py
+@@ -418,10 +418,26 @@
+         # check if start and goal are in freespace:
+         mask = self.check_samples_feasibility(node_set)
+         if mask.all() != True:
+-            log_warn("Start or End state in collision")
+-            result.plan_waypoints = [None for _ in range(num_problems)]
+-            result.valid_query = False
+-            result.debug_info = "Start or End state in collision"
++            # An invalid endpoint belongs to one query, not the entire batch.
++            # Search the feasible subset and restore the original row ordering
++            # before find_path interpolates and validates the full batch.
++            valid = mask.reshape(num_problems, 2).all(dim=1)
++            valid_indices = torch.where(valid)[0]
++            if valid_indices.numel() == 0:
++                log_warn("Start or End state in collision")
++                result.valid_query = False
++                result.debug_info = "Start or End state in collision"
++                return result
++            partial = self._find_path_impl(x_start[valid_indices], x_goal[valid_indices])
++            result.success[valid_indices] = partial.success
++            result.path_length[valid_indices] = partial.path_length
++            for index, path in zip(valid_indices.cpu().tolist(), partial.plan_waypoints):
++                result.plan_waypoints[index] = path
++            result.valid_query = partial.valid_query
++            result.debug_info = {
++                "invalid_endpoint_rows": torch.where(~valid)[0].cpu().tolist(),
++                "valid_query_debug_info": partial.debug_info,
++            }
+             return result
+ 
+         # if start and goal are same, return True:

@@ -1,0 +1,11 @@
+defaults:
+  - supermarket_four_view.yml
+  - dataset@data: supermarket
+  - _self_
+
+planner_backend: pink
+data:
+  datasets:
+    frames:
+      options:
+        video: false

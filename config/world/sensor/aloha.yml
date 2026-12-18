@@ -1,0 +1,4 @@
+defaults: [camera.yml, _self_]
+
+# Vertical field of view in degrees for the head and wrist cameras.
+vertical_fov: 40.0

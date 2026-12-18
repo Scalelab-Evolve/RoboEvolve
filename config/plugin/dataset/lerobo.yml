@@ -1,0 +1,28 @@
+defaults: [base.yml, _self_]
+
+datasets:
+  frames:
+    type: lerobot
+    keys: ["robot/robot/qpos", "robot/robot/target_qpos", "sensor/*/rgb"]
+    options:
+      fps: null  # Resolved from control_dt * every_n_steps before saving Session configs.
+      task: ???  # Set the task description at the composition site.
+      robot_type: aloha-agilex
+      image_mode: video  # video: MP4; image: lossless PNG embedded in Parquet.
+      vcodec: h264  # CPU; switch to h264_nvenc for NVIDIA GPU encoding.
+      video_workers: 8  # Shared pool across all env/camera streams; bounded, no frame drops.
+      video_batch_size: 8
+      worker_timeout: 600  # Seconds allowed for the live writer to respond.
+      encoder_threads: 1
+      decoder_threads: 1  # Dataset reader decodes cameras in parallel on CPU.
+      decode_device: cpu  # cuda enables NVDEC in the plugin reader; returns CPU RGB tensors.
+      video_crf: 20  # CPU CRF / GPU constant QP (not identical quality scales).
+      video_gop: 60
+      video_preset: veryfast
+      gpu_device: 0  # Device ordinal visible to the isolated writer process.
+      gpu_preset: p4
+      video_backend: torchcodec  # Upstream SDK reader backend, not an encoder selector.
+      # Set python to an interpreter with the official LeRobot v3 SDK.
+      feature_map:
+        robot/robot/qpos: observation.state
+        robot/robot/target_qpos: action

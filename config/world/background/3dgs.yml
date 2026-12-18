@@ -1,0 +1,65 @@
+# Runtime background settings. Per-scene geometry and calibration belong to assets.
+version: 2
+default_scene: 0590_841150
+settings:
+  hide_ground: true
+  3dgs:
+    enabled: true
+    scale: [1, 1, 1]
+    collision:
+      boxes: []
+    max_points: -1
+    seed: 0
+    gaussian_scale: 1.0
+    opacity: 1.0
+    background_color: [255, 255, 255]
+    render_supersampling: 1
+    composite_supersampling: 1
+    cache_background: true
+    render_batch_size: 8
+    packed: false
+    rgb_mode: composite
+    depth_mode: task
+    exclusion_boxes: []
+    depth_composite:
+      enabled: false
+      depth_tolerance: 0.02
+      min_background_alpha: 0.9
+      floor_tolerance: 0.15
+    composite_shadows:
+      enabled: false
+      receiver_margin: 0.1
+      receiver_depth_tolerance: 0.001
+      floor_offset: 0.0
+      floor_tolerance: 0.15
+      min_background_alpha: 0.9
+      samples_per_pixel: 64
+      max_accumulated_samples: 512
+      denoise: true
+    receiver:
+      point: [0, 0, 0]
+      normal: [0, 0, 1]
+      size: [1.5, 1.5]
+    anti_aliasing:
+      method: fxaa
+  hdr:
+    enabled: true
+    asset: warm_restaurant_2k.hdr
+    intensity: 650.0
+    exposure: 0.0
+    pose: [0, 0, 0, 0, 0, 0, 1]
+  lights:
+  - name: key
+    type: rect
+    pose: [-1.2, -0.8, 2.8, 0, 0, 0, 1]
+    intensity: 450.0
+    color_temperature: 6500.0
+    width: 1.5
+    height: 1.5
+    normalize: true
+  - name: fill
+    type: distant
+    pose: [0, 0, 0, 0.2588190451, 0, 0, 0.9659258263]
+    intensity: 150.0
+    angle: 5.0
+catalog: background/3DGS/scenes.yml

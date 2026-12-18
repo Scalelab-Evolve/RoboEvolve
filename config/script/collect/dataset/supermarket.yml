@@ -1,0 +1,22 @@
+defaults:
+  - hdf5.yml
+  - _self_
+
+datasets:
+  frames:
+    keys:
+      - robot/*/qpos
+      - robot/*/qvel
+      - robot/*/target_qpos
+      - robot/*/link/*/pose
+      - robot/*/chassis/pose
+      - scene/env_origin/world
+      - actor/*/pose
+      - actor/*/qpos
+      - sensor/*/contact_pos_w
+      - sensor/crate_counters/normal_force_matrix_w*
+      - sensor/door_fingers/force_matrix_w*
+      - sensor/*_box/normal_force_matrix_w
+      - sensor/*/rgb
+      - sensor/scanner/*rgb
+      - sensor/scanner/intrinsic_*

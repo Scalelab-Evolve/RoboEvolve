@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "evolve-curobo-planner"
+version = "0.1.0"
+description = "Serializable cuRobo V2 planner service for Evolve robot control groups"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+config = ["PyYAML>=6.0"]
+curobo = ["nvidia-curobo==0.9.0"]
+
+[tool.setuptools]
+package-dir = {"" = "../../../.."}
+packages = ["roboevolve", "plugin", "plugin.tool", "plugin.tool.planner", "plugin.tool.planner.curobo_planner"]

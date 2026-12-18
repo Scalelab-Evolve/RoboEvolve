@@ -1,0 +1,29 @@
+# Child configs are relative to this file; later entries override earlier ones.
+defaults:
+  - dataset@data: lerobo
+  - ../../world/sensor@sensor.camera: camera
+  - ../../world/background@background: 3dgs
+  - ../../world/render@render: ovrtx
+  - _self_
+
+task: ???
+background:
+  mode: hdr # Use common HDR lighting until a task scene or --background 3dgs is selected.
+task_options: {}
+session_options: {}
+seed: 1234
+num_envs: 16
+env_spacing: null
+task_config: null
+scene_id: null
+random_task_assets: false
+scheduling: null
+debug: false
+headless: true
+enable_cameras: true
+planner_timeout: 120.0
+planner_python: null
+planner_batch_size: null
+planner_ik_batch_size: null
+trajectory_dir: null
+report: null
