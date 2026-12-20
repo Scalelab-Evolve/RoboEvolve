@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from copy import deepcopy
 from pathlib import Path
+import re
 from typing import Any
 
 import torch
@@ -92,6 +93,16 @@ class BaseRobotCfg:
     # EE link -> T_tcp_ee, independent of planner/IK configuration.
     tcp2ee: Mapping[str, Any] = field(default_factory=dict)
 
+    @property
+    def embodiment(self) -> str | None:
+        """Stable model ID, independent of the instance name and asset location."""
+        model = self.metadata.get("embodiment")
+        if model is None and self.asset_path:
+            # Resolve after dataclasses.replace(), e.g. a mobile variant of a fixed arm.
+            parents = Path(self.asset_path).parents
+            model = next((p.name for p in parents if p.parent.name == "embodiments"), None)
+        return model if isinstance(model, str) and re.fullmatch(r"[\w-][\w.+-]*", model) else None
+
     def describe(self) -> dict[str, Any]:
         """Export static control metadata without native configs or runtime handles."""
         groups = []
@@ -107,7 +118,7 @@ class BaseRobotCfg:
         for arm in arms.values():
             if arm["ee_link"] in self.tcp2ee:
                 arm["tcp2ee"] = deepcopy(self.tcp2ee[arm["ee_link"]])
-        return {"name": self.name, "joint_names": self.joint_names,
+        return {"name": self.name, "embodiment": self.embodiment, "joint_names": self.joint_names,
                 "tcp2ee": deepcopy(dict(self.tcp2ee)), "arms": arms,
                 "control_groups": tuple(groups), "mobile_base": deepcopy(self.metadata.get("mobile_base"))}
 

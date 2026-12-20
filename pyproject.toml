@@ -4,9 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "roboevolve"
-version = "0.1.0"
+version = "0.2.0"
 description = "Modular runtime, scene interfaces and plugins for robot simulation"
-readme = "README.md"
 requires-python = ">=3.12"
 authors = [{ name = "Scalelab" }]
 dependencies = [
@@ -18,19 +17,19 @@ dependencies = [
 
 [project.optional-dependencies]
 datasets-hdf5 = ["h5py>=3.11,<4", "av>=15,<16"]
+benchmark = ["numpy>=1.26", "PyYAML>=6", "scipy>=1.14", "opencv-python>=4.8", "Pillow>=10.1", "shapely>=2.0"]
 supermarket = ["numpy>=1.26", "PyYAML>=6", "scipy>=1.14", "opencv-python>=4.8", "Pillow>=10.1"]
 # The exporter uses the LeRobot 0.4.4 API (v3 format, create(vcodec=...)).
-# SDK-backed Isaac Sim environments must preserve their provided Torch stack;
-# see README.md before installing this extra into such an environment.
+# SDK-backed Isaac Sim environments must preserve their provided Torch stack.
 datasets-lerobot = ["lerobot==0.4.4", "pyarrow>=18", "Pillow>=11,<13", "av>=15,<16"]
 transfer-cu13 = ["nvidia-nvcomp-cu13==6.0.0.12"]
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = [
-    "roboevolve", "roboevolve.*", "script", "script.launch", "task", "task.supermarket", "config",
+    "roboevolve", "roboevolve.*", "script", "script.launch", "task", "task.supermarket", "task.kitchen", "task.lab", "config",
     "plugin", "plugin.common", "plugin.check", "plugin.dataset", "plugin.dataset.common",
-    "plugin.interaction", "plugin.perception", "plugin.randomizer", "plugin.skill",
+    "plugin.instrument", "plugin.interaction", "plugin.perception", "plugin.randomizer", "plugin.skill",
     "plugin.tool", "plugin.tool.check", "plugin.tool.planner", "plugin.tool.planner.common",
     "plugin.tool.planner.curobo_planner", "plugin.tool.planner.pink_planner", "plugin.tool.planner.navigation_planner",
 ]
@@ -38,8 +37,9 @@ namespaces = false
 
 [tool.setuptools.package-data]
 "script" = ["patches/*.patch"]
-"*" = ["*.md"]
-"config" = ["**/*.yml", "**/*.md"]
+"task.lab" = ["resources/*.png"]
+"roboevolve.engine.physics.mujoco_autobio" = ["dependencies/*.txt"]
+"config" = ["**/*.yml"]
 "roboevolve.scene.sensor.sensors.utils" = ["environment.yml"]
 "plugin.tool.planner.pink_planner" = ["requirements.txt"]
 "plugin.tool.planner.curobo_planner" = ["pyproject.toml", "scripts/*.sh"]

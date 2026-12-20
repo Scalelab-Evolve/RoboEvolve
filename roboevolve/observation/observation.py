@@ -198,6 +198,10 @@ class Observation:
         """Read several fields through one manager/transport batch."""
         names = tuple(keys)
         if self._manager is not None:
+            if not self._admin and self._allowed_keys is not None:
+                for name in names:
+                    if name not in self._allowed_keys and not self._manager.can_resolve(name, self._allowed_keys):
+                        raise ObservationAccessError(name)
             return self._manager.read_many(names, world_ids=world_ids, env_ids=env_ids,
                                            observation=self, target_device=target_device)
         return {name: self.read(name, world_ids, env_ids, target_device=target_device) for name in names}

@@ -1,0 +1,3 @@
+[submodule "plugin/RoboRSIBench"]
+	path = plugin/RoboRSIBench
+	url = ../RoboRSIBench.git

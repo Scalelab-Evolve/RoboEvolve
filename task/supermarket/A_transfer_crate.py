@@ -19,7 +19,7 @@ COUNTER_A = (1.86, -2.38, .882)
 COUNTER_B = (7.35, -1.93, .874)
 
 
-@task("kitchen.A_transfer_crate", category="mobile")
+@task("supermarket.A_transfer_crate", category="mobile")
 class A_TransferCrate(BaseSupermarketTask):
     policy_available_entity = (
         "robot/robot",
@@ -33,13 +33,9 @@ class A_TransferCrate(BaseSupermarketTask):
 
     def instruction(self, env_id):
         return (
-            "You are in the supermarket checkout area, near the shorter counter, checkout A. "
-            "The other counter is several meters away. From your starting orientation, look roughly "
-            "ahead and to the right for checkout B, the longer counter near the glass doors. The produce display "
-            "can help you orient yourself. "
-            "You can move either arm to get wrist-camera images while you explore. "
-            "Use both grippers to lift the crate from checkout A, carry it to checkout B, "
-            "and set it down securely anywhere on its countertop."
+            "Use both grippers to lift the crate from checkout A (the shorter counter) and carry it "
+            "to checkout B (the longer counter near the glass doors). Release it and leave it stable "
+            "anywhere on the countertop at checkout B."
         )
 
     def configure_world(self, cfg):

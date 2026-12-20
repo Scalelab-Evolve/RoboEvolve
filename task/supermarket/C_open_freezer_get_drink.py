@@ -14,7 +14,7 @@ from .common import (
 )
 
 
-@task("kitchen.C_open_freezer_get_drink", category="mobile")
+@task("supermarket.C_open_freezer_get_drink", category="mobile")
 class C_OpenFreezerGetDrink(BaseSupermarketTask):
     policy_available_entity = (
         "robot/robot",
@@ -88,10 +88,8 @@ class C_OpenFreezerGetDrink(BaseSupermarketTask):
     def instruction(self, env_id):
         label = self.bottles[self.episodes[env_id].target].label
         return (
-            "You are in the supermarket's drinks section, near a freezer with a closed door and "
-            "several shelves of drinks. Look along the door's edge for its built-in grip. "
-            f"Use the grip to pull the door open, then look for {label} among the drinks. "
-            "Take it out and hold it clear of the cabinet. Keep the other drinks upright and on their shelves."
+            f"Open the freezer door by its grip, then take out the {label} and hold it steady, "
+            "fully clear of the cabinet. Keep the other drinks upright and on their shelves."
         )
 
     @classmethod

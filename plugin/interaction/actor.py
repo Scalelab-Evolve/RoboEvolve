@@ -116,6 +116,17 @@ class SceneObject:
     set_poses = set_pose
 
 
+@tool('interaction.place_authored', category='interaction')
+def place_authored(observation, args, *, resources):
+    """Reset an authored layout, preserving intentional contacts between actors."""
+    envs = selected_env_ids(args)
+    placements = tuple(('actor', name, placement_pose(pose, envs))
+                       for name, pose in args['poses'].items())
+    response = yield PlaceScene(placements, env_ids=envs,
+        expected_revision=observation.metadata['scene_layout']['revision'])
+    return result(response, 'placement')
+
+
 def register(manager):
     from plugin.randomizer.service import register_tools
-    register_tools(manager, (create_actor, replace_actor, place_actor))
+    register_tools(manager, (create_actor, replace_actor, place_actor, place_authored))

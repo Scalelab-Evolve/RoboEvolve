@@ -29,7 +29,7 @@ RAIL_LIFT = .092
 AISLE_X = .665
 
 
-@task("kitchen.B_rotate_shelf_stock", category="tabletop")
+@task("supermarket.B_rotate_shelf_stock", category="tabletop")
 class B_RotateShelfStock(BaseSupermarketTask):
     policy_available_entity = (
         "robot/robot",
@@ -57,12 +57,10 @@ class B_RotateShelfStock(BaseSupermarketTask):
 
     def instruction(self, env_id):
         return (
-            "You are in the supermarket's grain section. Find the four rice bags with production-date labels. "
-            "They occupy two adjacent columns across the front and rear rows of the middle shelf. "
-            "Place the two bags with the earliest production dates in those two front slots and the other two "
+            "Arrange the four date-labeled rice bags in their two adjacent columns on the middle shelf. "
+            "Place the two bags with the earliest production dates in the front slots and the other two "
             "in the rear slots. Either left-to-right order is fine within each row. "
-            "You may temporarily set a bag down to the side on the shelf while rearranging the others. "
-            "Let the four bags settle and keep the bags upright and on their shelves."
+            "Leave the four bags stable and all bags upright on their shelves."
         )
 
     def configure_world(self, cfg):

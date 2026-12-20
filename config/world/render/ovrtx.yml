@@ -1,6 +1,8 @@
 # One pool per runtime. Workers alternate frames and keep their own DLSS history.
 backend: ovrtx
 engines: 2
+# Queue RGB snapshots while physics advances. Explicit current-frame reads still wait.
+pipeline: true
 # auto groups cameras with matching resolution and intrinsics per sample.
 # all requires one compatible group. separate creates one product per camera.
 batch: auto

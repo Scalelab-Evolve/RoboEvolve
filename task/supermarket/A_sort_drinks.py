@@ -13,7 +13,7 @@ from .common import (
 )
 
 
-@task("kitchen.A_sort_drinks", category="tabletop")
+@task("supermarket.A_sort_drinks", category="tabletop")
 class A_SortDrinks(BaseSupermarketTask):
     policy_available_entity = (
         "robot/robot",
@@ -84,14 +84,8 @@ class A_SortDrinks(BaseSupermarketTask):
 
     def instruction(self, env_id):
         return (
-            "You are in the supermarket's drinks section, facing an open freezer with three shelves. "
-            "The drinks on each shelf are usually of the same kind. One drink is out of place "
-            "and could be on any shelf. "
-            "You can move either arm a little to see how its wrist-camera view changes. "
-            "You can also try opening and closing either gripper in free space to see how it responds. "
-            "Find the misplaced drink and return it to the shelf with matching drinks. "
-            "If the front row is full, look for space behind a front bottle that you could push back "
-            "to make room. Keep the other drinks upright and on their shelves."
+            "Pick up the misplaced drink and return it to the freezer shelf with matching drinks. "
+            "Release it and leave it stable. Keep the other drinks upright and on their shelves."
         )
 
     def correct_shelf(self, obs, pose):

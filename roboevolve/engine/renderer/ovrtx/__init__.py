@@ -13,7 +13,10 @@ class OVRTXRenderer(IsaacLabRenderer):
         return Config(**options)
 
     def _bind_scene_input(self, scene_input):
+        if self.native.object_paths != scene_input.object_paths:
+            self.native.close()
         self.native.source = scene_input.source
+        self.native.object_paths = scene_input.object_paths
 
     def _capture_bound_scene(self, requests):
         self.native.render_batch([r.render_data for r in requests])

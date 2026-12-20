@@ -18,8 +18,10 @@ def request(address, payload, *, timeout=120):
         connection.sendall(json.dumps(payload).encode() + b'\n')
         stream = connection.makefile('rb')
         line = stream.readline(MAX_MESSAGE + 1)
-        if not line or len(line) > MAX_MESSAGE:
-            raise RuntimeError('Worker disconnected or response exceeded transport limit')
+        if not line:
+            raise ConnectionError('Worker disconnected before replying')
+        if len(line) > MAX_MESSAGE:
+            raise RuntimeError('Worker response exceeded transport limit')
         result = json.loads(line)
         if not result.get('ok'):
             raise RuntimeError(result.get('error', 'Remote operation failed'))

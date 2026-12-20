@@ -38,7 +38,7 @@ class Inventory:
     labels: dict
 
 
-@task("kitchen.B_scan_inventory", category="mobile")
+@task("supermarket.B_scan_inventory", category="mobile")
 class B_ScanInventory(BaseSupermarketTask):
     policy_available_entity = (
         "robot/robot",
@@ -70,9 +70,8 @@ class B_ScanInventory(BaseSupermarketTask):
     def instruction(self, env_id):
         codes = ", ".join(SKUS.values())
         return (
-            "You are in a supermarket aisle with shelves of packaged goods. Three products have barcode labels. "
-            "Look near the middle shelf for a handheld scanner. Pick it up and move along the aisle to scan barcodes "
-            f"{codes} in any order. Leave the products upright in their shelf positions and keep holding the scanner."
+            f"Use the handheld scanner to scan barcodes {codes} in any order. "
+            "Leave the products upright in their shelf positions and keep holding the scanner steady."
         )
 
     def resample_episode(self, rng, layout):

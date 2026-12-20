@@ -1,0 +1,59 @@
+defaults:
+  - ../world@worlds.lab: task
+  - "../plugin/dataset@plugin_manager.module_options[plugin.dataset]": lerobo
+  - _self_
+
+runtime_manager:
+  use_ray: false
+  device_capacity: 1
+
+worlds:
+  lab:
+    task: lab.A_pick_designated_tube
+    seed: 1247
+    background:
+      hdr:
+        enabled: false
+      lights:
+        - ${..settings.lights.0}
+        - ${..settings.lights.1}
+        - name: white_dome
+          type: dome
+          intensity: 1300.0
+          color: [1.0, 1.0, 1.0]
+    scene:
+      num_envs: 1
+      env_spacing: 5.0
+    launch:
+      physics: mujoco-autobio
+      require_kit: true
+      experience: ${oc.env:LAB_RTX_EXPERIENCE,''}
+    render:
+      backend: ovrtx
+    layout_manager:
+      assets_root: ${oc.env:ROBOEVOLVE_LAB_ASSETS_ROOT,null}
+    task_options:
+      include_sensors: true
+    plugins:
+      tool.planner:
+        python: ${oc.env:LAB_PLANNER_PYTHON,plugin/tool/planner/curobo_planner/.venv/bin/python}
+    sim:
+      dt: 0.002            # 500 Hz physics
+      render_interval: ${..decimation}
+    decimation: 20         # 25 Hz control and rendering
+    render_on_step: true
+    persistence:
+      keys: ["robot/*/qpos", "robot/*/target_qpos", "sensor/*/rgb"]
+      every_n_steps: 1
+
+plugin_manager:
+  module_options:
+    plugin.dataset:
+      datasets:
+        frames:
+          keys: ${worlds.lab.persistence.keys}
+          options:
+            python: ${oc.env:LEROBOT_PYTHON,.cache/lerobot-env/bin/python}
+            task: ${worlds.lab.task}
+            robot_type: ur5e
+            fps: 25

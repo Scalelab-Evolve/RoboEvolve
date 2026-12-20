@@ -32,10 +32,6 @@ ASSET_ROOT = Path(__file__).resolve().parents[2] / "assets"
 ROOM = ASSET_ROOT / "scene/supermarket/00004"
 TASK_ASSETS = ASSET_ROOT / "objects/rigid/supermarket"
 LABEL_ASSETS = TASK_ASSETS / "label"
-HAND_EXPLORATION_HINT = (
-    "You can move either arm a little to see how its wrist-camera view changes. "
-    "You can also try opening and closing either gripper in free space to see how it responds."
-)
 
 def milestone(name, score, description, **edges):
     return CheckNode(name=name, score=score, progress=score / 100, description=description, **edges)

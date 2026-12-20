@@ -3,6 +3,7 @@ from __future__ import annotations
 
 
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any, Iterator
 
@@ -42,6 +43,9 @@ class SensorManager:
         self._wrappers: dict[str, Any] = {}
         self._wrapper_configs: dict[str, SensorWrapperCfg] = {}
         self._renderers = {}
+        self._rgb_executor = None
+        self._stream_names = ()
+        self._prefetched_rgb = None
         self._configs: dict[str, Any] = {}
         self._declarations: dict[str, Any] = {}
         self._samples: dict[str, Any] = {}
@@ -312,13 +316,97 @@ class SensorManager:
         for renderer in self._renderers.values():
             renderer.close()  # Adapters own their bindings, not the native sensors.
         self._renderers.clear()
-        self._samples.clear()
+        self.invalidate()
         self._initialized = False
         self.world.engine.rebind_scene_data()
         self.initialize(sim=sim, scene=scene)
         for name, config in wrappers.items():
             if name not in self._wrappers:
                 self.wrap(name, config)
+
+    def submit_rgb(self, names, consume=None, *, all_channels=False):
+        """Queue OVRTX camera tiles, or return None for the regular sensor path.
+
+        Only the owner reads scene data. A single receiver copies every tile
+        before releasing the worker's shared buffers. Futures contain CPU tensors
+        indexed by sensor name and then environment, in declaration order.
+        """
+        self._check_open()
+        names = tuple(dict.fromkeys(names))
+        if not names or not getattr(self.world.cfg, "render", {}).get("pipeline", True):
+            return None
+        # The native tiles of an opted-in wrapper may be prefetched, but never
+        # delivered as the wrapper's output. sample() applies its processing.
+        if any(name in self._wrappers and not (
+            all_channels and getattr(self._wrappers[name], "prefetch_native_rgb", False)
+        ) for name in names):
+            return None
+        if self._prefetched_rgb is not None and not all_channels and set(names).issubset(self._stream_names):
+            # Preview and recording can share a command snapshot without a second render.
+            snapshot = self._prefetched_rgb
+
+            def select_rgb():
+                channels = snapshot.result()
+                images = {name: channels[name]["rgb"] for name in names}
+                return images if consume is None else consume(images)
+
+            return self._rgb_executor.submit(select_rgb)
+        cameras = [self._natives.get(n) for n in names]
+        if any(not isinstance(c, CameraSensor) or "rgb" not in c.cfg.data_types
+               or c.cfg.update_period for c in cameras):
+            return None
+        renderer = cameras[0].renderer
+        if any(c.renderer is not renderer for c in cameras) or getattr(renderer, "backend_id", None) != "ovrtx":
+            return None
+        bridge = renderer.native
+        paths = {p for c in cameras for p in c.camera_paths}
+        if not bridge.engines or bridge.calibration_dirty or paths != bridge.camera_index.keys():
+            self.sample(names=names, force=True)
+        sizes = [len(c.camera_paths) for c in cameras]
+        if self._rgb_executor is None:
+            self._rgb_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ovrtx-receive")
+
+        def copy_images(tiles):
+            offset = 0
+            images = {}
+            for name, count in zip(names, sizes):
+                rows = tiles[offset:offset + count]
+                if all_channels:
+                    images[name] = {k: torch.stack([torch.from_numpy(t[k]) for t in rows]) for k in rows[0]}
+                else:
+                    images[name] = torch.stack([torch.from_numpy(t) for t in rows])
+                offset += count
+            return images if consume is None else consume(images)
+
+        self.world.engine.prepare_capture()
+        return bridge.submit_rgb(self.world.engine.fabric.read(), cameras, self._rgb_executor,
+                                 copy_images, all_channels=all_channels)
+
+    def stream_rgb(self, names):
+        """Prefetch selected interactive views at the end of each physics command."""
+        # Check-only camera sensors must share the fixed OVRTX product layout
+        # even when a policy or recorder never requests their images.
+        wrapped = [name for name, sensor in self._wrappers.items()
+                   if getattr(sensor, "prefetch_native_rgb", False)]
+        selected = tuple(dict.fromkeys([*names, *wrapped])) if names else ()
+        if selected != self._stream_names:
+            self._stream_names = selected
+            self._prefetched_rgb = None
+
+    def prefetch_rgb(self):
+        if self._stream_names:
+            self._prefetched_rgb = self.submit_rgb(self._stream_names, all_channels=True)
+
+    def current_camera_frame(self, metadata, names):
+        """Borrow only the owned CPU result for this exact command revision."""
+        if (self._prefetched_rgb is None or self._state is None
+                or self.world.world_id != metadata.get("world_id")
+                or self.world.revision != metadata.get("revision")
+                or self._state.physics_step_count != metadata.get("physics_step")
+                or not set(names).issubset(self._stream_names)
+                or not self._wrappers.keys().isdisjoint(names)):
+            return None
+        return self._prefetched_rgb
 
     def sample(self, *, state: Any = None,
                      env_ids: Any = None, force: bool = False,
@@ -342,7 +430,26 @@ class SensorManager:
             if isinstance(sensor, CameraMix3DGS):
                 capture_groups.setdefault(type(sensor).capture_batch, []).append(name)
         step = 0 if self._state is None else int(self._state.physics_step_count)
+        if not force and self._prefetched_rgb is not None:
+            from roboevolve.engine.renderer.backend import RenderResult
+            for name in pending:
+                if name not in self._stream_names:
+                    continue
+                camera = self.camera(name)
+                mask = camera.due(now)
+                if not mask.any():
+                    continue
+                cameras = camera_groups[camera.renderer]
+                cameras[:] = [(c, m) for c, m in cameras if c is not camera]
+                camera.prepare_capture(mask, self.world.engine.fabric.read())
+                data = camera.data
+                for channel, value in self._prefetched_rgb.result()[name].items():
+                    data.output[channel].copy_(value.reshape_as(data.output[channel]))
+                camera.finish_capture(RenderResult(data.output, data.info))
+                camera.mark_captured(now, mask)
         for renderer, cameras in camera_groups.items():
+            if not cameras:
+                continue
             scene_frame = self.world.engine.fabric.read()
             requests = tuple(camera.prepare_capture(mask, scene_frame) for camera, mask in cameras)
             results = self.world.engine.capture(renderer, requests, physics_step_count=step)
@@ -391,6 +498,7 @@ class SensorManager:
         self._requests.add(name)
 
     def invalidate(self, names=None) -> None:
+        self._prefetched_rgb = None
         if names is None:
             self._samples.clear()
         else:
@@ -477,6 +585,7 @@ class SensorManager:
         }
 
     def reset(self, env_ids: Any = None) -> None:
+        self._prefetched_rgb = None
         for native in self._natives.values():
             if isinstance(native, CameraSensor):
                 native.invalidate(env_ids)
@@ -508,6 +617,10 @@ class SensorManager:
         if (resources := getattr(self.world, "layout_manager", None)) is not None:
             resources.forget_instance_binding("sensor")
         errors = []
+        if self._rgb_executor is not None:
+            self._rgb_executor.shutdown(wait=True)
+            self._rgb_executor = None
+        self._prefetched_rgb = None
         for wrapper in self._wrappers.values():
             try:
                 wrapper.close()

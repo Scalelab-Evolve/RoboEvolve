@@ -10,11 +10,11 @@ from task.registry import task
 from .common import (
     AMBER, BaseSupermarketTask, DRINKS, Drink, FREEZER_BASE_JITTER, FREEZER_HANDS,
     FREEZER_LANES, FREEZER_ROBOT_POSE, FreezerEpisode, FreezerObservations,
-    HAND_EXPLORATION_HINT, PICK_LANES, WINE, add_bottles, bottle_pose, configure_freezer,
+    PICK_LANES, WINE, add_bottles, bottle_pose, configure_freezer,
     declare_bottle_contacts, freezer_door_options, freezer_station, milestone,
 )
 
-@task("kitchen.A_get_drink", category="tabletop")
+@task("supermarket.A_get_drink", category="tabletop")
 class A_GetDrink(BaseSupermarketTask):
     policy_available_entity = (
         "robot/robot",
@@ -50,12 +50,8 @@ class A_GetDrink(BaseSupermarketTask):
         episode = self.episodes[env_id]
         drink = self.bottles[episode.target]
         return (
-            "You are in the supermarket's drinks section, facing an open freezer with rows of drinks. "
-            "The middle shelf is a good place to start looking for the brand label. "
-            f"{HAND_EXPLORATION_HINT} "
-            f"Find a bottle of {drink.label}, take it out, and hold it clear of the cabinet. "
-            "You may recover a fallen bottle and finish the task, but tipping the target bottle "
-            "costs the protection bonus. Keep the other drinks upright and on their shelves."
+            f"Take a bottle of {drink.label} from the middle shelf of the freezer and hold it fully clear "
+            "of the cabinet. Keep the bottle upright throughout and leave the other drinks upright on their shelves."
         )
 
     def architecture(self):

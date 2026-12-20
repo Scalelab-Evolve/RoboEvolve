@@ -13,7 +13,7 @@ from .common import (
 )
 
 
-@task("kitchen.B_get_drink", category="tabletop")
+@task("supermarket.B_get_drink", category="tabletop")
 class B_GetDrink(BaseSupermarketTask):
     policy_available_entity = (
         "robot/robot",
@@ -40,12 +40,8 @@ class B_GetDrink(BaseSupermarketTask):
     def instruction(self, env_id):
         target = self.episodes[env_id].target
         return (
-            "You are in the supermarket's drinks section, facing an open freezer with bottles and cans "
-            "from several brands. The drink you are looking for could be at different heights "
-            "or farther along a shelf. "
-            "Package shape and color can help you narrow the search before you check the label. "
-            f"Find the {self.bottles[target].label}, take it out, and hold it clear of the cabinet. "
-            "Keep the other drinks upright and on their shelves."
+            f"Take the {self.bottles[target].label} out of the freezer and hold it steady, fully clear "
+            "of the cabinet. Keep the other drinks upright and on their shelves."
         )
 
     def architecture(self):

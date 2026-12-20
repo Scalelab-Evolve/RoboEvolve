@@ -9,6 +9,7 @@ from typing import Any, Iterator
 import torch
 
 from roboevolve.interface.action import ActionCommand, ActionType, ControlGroup
+from roboevolve.observation.utils.values import encode_label
 from roboevolve.utils.routing import PathRouter
 from roboevolve.utils.indexing import find_scene_component, resolve_prim_paths, select_env_ids
 
@@ -50,6 +51,7 @@ class RobotManager:
     def register_observation(self) -> None:
         """Register only the canonical, explicitly named robot fields."""
         self._observations = PathRouter()
+        self._observations.register("<name>/embodiment", self._read_embodiment)
         self._observations.register("<name>/origin/env", self._read_env_origin)
         self._observations.register("<name>/link/<link>/pose", self._read_link_pose)
         self._observations.register("<name>/qpos", lambda name, env_ids: self._robots[name].get_qpos(env_ids))
@@ -146,8 +148,7 @@ class RobotManager:
         """Robot state is refreshed by the native scene update."""
 
     def available_keys(self) -> tuple[str, ...]:
-        # Native state fields stay Tensor-only; static descriptions are metadata.
-        fields = ("qpos", "qvel", "effort", "qlimits", "origin/env", "target_qpos", "target_qvel")
+        fields = ("embodiment", "qpos", "qvel", "effort", "qlimits", "origin/env", "target_qpos", "target_qvel")
         keys = [f"{name}/{field}" for name in self._robots for field in fields]
         for name, robot in self._robots.items():
             if robot.cfg.metadata.get('mobile_base'):
@@ -357,6 +358,11 @@ class RobotManager:
             values = self._origin_poses[key]
             return values if env_ids is None else values.index_select(0, torch.tensor(env_ids, device=values.device, dtype=torch.long))
         return self._observations.read(key, env_ids=env_ids)
+
+    def _read_embodiment(self, name, env_ids):
+        robot = self.get(name)
+        count = robot.num_envs if env_ids is None else len(env_ids)
+        return encode_label(robot.cfg.embodiment or "unknown", count)
 
     def _read_env_origin(self, name, env_ids):
         values = self._robots[name]._as_tensor(self.world.scene.env_origins)

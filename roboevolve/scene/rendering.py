@@ -12,6 +12,7 @@ def _renderer_options(options, default):
     options = dict(options)
     backend = options.pop("backend", default)
     options.pop("keep_render_products_enabled", None)
+    options.pop("pipeline", None)
     if backend != "ovrtx":
         options.pop("batch", None)
         options.pop("quality", None)

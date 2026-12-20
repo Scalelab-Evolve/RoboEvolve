@@ -14,7 +14,7 @@ from .common import (
 )
 
 
-@task("kitchen.A_restock_shelf", category="tabletop")
+@task("supermarket.A_restock_shelf", category="tabletop")
 class A_RestockShelf(BaseSupermarketTask):
     policy_available_entity = (
         "robot/robot",
@@ -39,12 +39,8 @@ class A_RestockShelf(BaseSupermarketTask):
 
     def instruction(self, env_id):
         return (
-            "You are in the supermarket's grain section, facing shelves with rice bags lined up in rows. "
-            "There is a gap in the front row. The middle shelf is a good place to start looking. "
-            "You can move either arm a little to see how its wrist-camera view changes. "
-            "You can also try opening and closing either gripper in free space to see how it responds. "
-            "Grasp the bag directly behind the gap and bring it forward to fill the front row. "
-            "Leave its front facing the aisle. "
+            "Grasp the rice bag directly behind the gap in the front row and move it into that gap. "
+            "Release it and leave it standing steadily with its front facing the aisle. "
             "Keep the other bags upright and on their shelves."
         )
 

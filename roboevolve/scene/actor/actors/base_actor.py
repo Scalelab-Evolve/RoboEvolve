@@ -317,6 +317,12 @@ class BaseActor:
     def set_mass(self, mass: Any, env_ids: Any = None) -> None:
         raise TypeError("Mass requires a RigidBody actor.")
 
+    def pre_physics_step(self, dt: float) -> None:
+        """Override to apply inputs before each physical solve, including manual steps."""
+
+    def post_physics_step(self, dt: float) -> None:
+        """Override to consume the freshly published native state after every solve."""
+
     def update(self, dt: float = 0.0) -> None:
         self._require_ready()
 

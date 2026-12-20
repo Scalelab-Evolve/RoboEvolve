@@ -43,6 +43,8 @@ def create_fluid_points(stage, path, *, count, diameter, material_path, material
     points.GetPrim().SetCustomDataByKey("fluid_particle_spacing", diameter)
     points.MakeInvisible()
     surface = UsdGeom.Mesh.Define(stage, path.rsplit("/", 1)[0]+"/surface")
+    points.GetPrim().CreateRelationship("roboevolve:renderSurface").SetTargets([surface.GetPath()])
+    surface.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
     surface.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
     surface.CreatePointsAttr([])
     surface.CreateFaceVertexCountsAttr([])

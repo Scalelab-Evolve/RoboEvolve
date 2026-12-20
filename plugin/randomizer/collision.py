@@ -50,6 +50,12 @@ def parts_intersect(first, second, clearance=0.):
             planes = np.concatenate((ha, hb))
             result = linprog(np.zeros(3), A_ub=planes[:, :3], b_ub=-planes[:, 3],
                              bounds=[(None, None)]*3, method='highs')
+            if result.status == 4:
+                # Nearly parallel faces on rotated meshes can leave HiGHS
+                # undecided. Solve the same half-spaces without presolve.
+                result = linprog(np.zeros(3), A_ub=planes[:, :3], b_ub=-planes[:, 3],
+                                 bounds=[(None, None)]*3, method='highs-ipm',
+                                 options={'presolve': False})
             if result.status == 0:
                 return True
             if result.status != 2:

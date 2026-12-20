@@ -1,4 +1,4 @@
-"""Fluid population initialized inside a declared vessel, owned by the engine."""
+"""Fluid actors integrate after each native physical step."""
 from dataclasses import dataclass, field
 import json
 import math
@@ -25,6 +25,7 @@ class FluidCfg(BaseActorCfg):
 
 
 class FluidActor(BaseActor):
+    has_particles = True
     actor_type = 'fluid'
 
     @property
@@ -97,6 +98,9 @@ class FluidActor(BaseActor):
     def particles(self, env_ids=None, *, velocities=False):
         values = self.system.velocities if velocities else self.system.positions
         return values if env_ids is None else values[list(env_ids)]
+
+    def post_physics_step(self, dt: float) -> None:
+        self.system.step(dt)
 
     def get_poses(self, env_ids=None, *, frame='world'):
         centers = self.particles(env_ids).mean(dim=1)

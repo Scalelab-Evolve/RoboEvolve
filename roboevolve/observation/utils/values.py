@@ -7,6 +7,25 @@ import torch
 from roboevolve.utils.pose import Pose
 
 
+LABEL_BYTES = 128
+
+
+def encode_label(label: str, count: int) -> torch.Tensor:
+    """UTF-8 rows have fixed width so different worlds can share a batch."""
+    data = label.encode("utf-8")
+    if len(data) > LABEL_BYTES or 0 in data:
+        raise ValueError(f"Label must fit in {LABEL_BYTES} UTF-8 bytes without NUL")
+    row = torch.tensor(list(data.ljust(LABEL_BYTES, bytes(1))), dtype=torch.uint8)
+    return row.repeat(count, 1)
+
+
+def decode_label(row: torch.Tensor) -> str:
+    """Decode one selected environment's label."""
+    if row.dtype != torch.uint8 or row.shape != (LABEL_BYTES,):
+        raise ValueError("Expected one fixed-width uint8 label row")
+    return bytes(row.tolist()).rstrip(bytes(1)).decode("utf-8")
+
+
 def is_packed_points(value: Any) -> bool:
     """Recognize the public ``(Pose, starts)`` semantic-point value."""
     return (isinstance(value, tuple) and len(value) == 2

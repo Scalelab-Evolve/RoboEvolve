@@ -4,8 +4,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from copy import deepcopy
-from math import isfinite
-from typing import Any
+from math import isclose, isfinite
+from typing import Any, Callable
 
 from ..contracts import SceneDataSource
 
@@ -17,12 +17,16 @@ class StepResult:
     reports: tuple[Any, ...] = ()
 
 
+class PhysicsStepError(RuntimeError):
+    """A solver could not produce a valid next state after exhausting recovery."""
+
+
 class UnsupportedCapabilityError(RuntimeError):
     """An adapter cannot provide the requested simulation capability."""
 
 
 class PhysicsBackend(ABC):
-    """One control frame per step; adapters own the complete decimation loop.
+    """Advance a requested number of physical steps, optionally bracketing each solve.
 
     Constructors store bindings only. initialize() acquires resources or attaches
     to an already initialized SDK context. reset() is the explicit recovery
@@ -72,15 +76,39 @@ class PhysicsBackend(ABC):
         if self.phase != "ready":
             raise RuntimeError(f"{self.backend_id} is not ready (phase={self.phase})")
 
-    def step(self, *, single: bool = False) -> StepResult:
+    def step(self, *, steps: int | None = None, single: bool = False,
+             pre_step: Callable[[float], None] | None = None,
+             post_step: Callable[[float], None] | None = None) -> StepResult:
+        """Hooks receive physics_dt. Only hook-free batches may use native folding."""
         self._require_ready()
+        if single and steps is not None:
+            raise ValueError("Specify either single or steps")
+        count = (1 if single else self.decimation) if steps is None else steps
+        if type(count) is not int or count < 1:
+            raise ValueError("steps must be a positive integer")
         try:
-            result = self._step_single() if single and self.decimation != 1 else self._step()
+            if pre_step is None and post_step is None and count == self.decimation:
+                result = self._step()
+            else:
+                result = self._step_sequence(count, pre_step, post_step)
         except BaseException:
             self.phase = "recovery_required"
             raise
         self.revision += 1
         return result
+
+    def _step_sequence(self, steps, pre_step, post_step):
+        reports = []
+        for _ in range(steps):
+            if pre_step is not None:
+                pre_step(self.physics_dt)
+            result = self._step() if self.decimation == 1 else self._step_single()
+            if result.physics_steps != 1 or not isclose(result.simulated_dt, self.physics_dt):
+                raise RuntimeError("Backend did not advance exactly one physics step")
+            reports.extend(result.reports)
+            if post_step is not None:
+                post_step(self.physics_dt)
+        return StepResult(steps, self.physics_dt * steps, tuple(reports))
 
     def _step_single(self) -> StepResult:
         raise UnsupportedCapabilityError(f"{self.backend_id} cannot step with a different decimation")

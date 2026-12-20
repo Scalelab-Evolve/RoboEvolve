@@ -136,17 +136,23 @@ class AlphacoreMuJoCoPhysics(PhysicsBackend):
             raise
 
     def _step(self):
+        return self._advance(self.decimation)
+
+    def _step_single(self):
+        return self._advance(1)
+
+    def _advance(self, steps):
         import torch
         if str(self.model.device).startswith('cuda'):
             torch.cuda.synchronize(str(self.model.device))
         self.solver.upload_control(self.sim_data)
-        for _ in range(self.decimation):
+        for _ in range(steps):
             self.solver.step(self.sim_data, self.physics_dt)
         # mj_step integrates qpos after computing xpos/xquat. The vendor's
         # body writeback therefore lags its joint state by one substep. Publish
         # the native articulation FK of the accepted joint state at this clock.
         self.solver._write_rigid_state_from_joint_fk(self.sim_data)
-        return StepResult(self.decimation, self.physics_dt*self.decimation)
+        return StepResult(steps, self.physics_dt*steps)
 
     def _forward(self):
         import torch

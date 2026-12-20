@@ -117,7 +117,7 @@ class MuJoCoExtensions:
         self._add_threads_and_pairs(mujoco, spec, model)
         for articulation in self.specs.values():
             for button in articulation.get("buttons", []):
-                # Beta keeps fixed rigid actors as kinematic bodies. A touch
+                # RoboEvolve keeps fixed rigid actors as kinematic bodies. A touch
                 # site must belong to the body owning the contacted colliders.
                 root = articulation['prim_path'].rstrip('/')
                 bodies = [str(label) for label in model.body_label

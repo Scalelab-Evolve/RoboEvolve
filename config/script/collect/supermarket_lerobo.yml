@@ -3,7 +3,7 @@ defaults:
   - dataset@data: lerobo
   - _self_
 
-task: kitchen.C_get_dated_product
+task: supermarket.C_get_dated_product
 data:
   datasets:
     frames:

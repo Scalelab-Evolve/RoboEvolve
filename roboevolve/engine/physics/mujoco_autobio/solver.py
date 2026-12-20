@@ -28,7 +28,7 @@ def _get_mujoco_solver_class():
         """
 
         def __init__(self, model, *, extensions=None, noslip_iterations=2, native_ccd=False,
-                     implicit_free_bodies=False, step_dt=0.002, **options):
+                     implicit_free_bodies=False, arena_bytes=None, step_dt=0.002, **options):
             from math import isfinite
             from .mechanisms import MuJoCoExtensions
             from .options import validate_options
@@ -57,6 +57,7 @@ def _get_mujoco_solver_class():
                 reference.zero_()
             self.extensions = extensions
             self.noslip_iterations, self.native_ccd = noslip_iterations, native_ccd
+            self.arena_bytes = arena_bytes
             self.step_dt = float(step_dt)
             if self.noslip_iterations:
                 # MuJoCo-Warp AUTO switches to sparse above 32 DOFs, including co-resident environments.
@@ -91,6 +92,8 @@ def _get_mujoco_solver_class():
 
                 def compile(spec):
                     spec._spec.option.timestep = self.step_dt
+                    if self.arena_bytes is not None:
+                        spec._spec.memory = self.arena_bytes
                     # Newton locks kinematic bodies with large armature. Their
                     # contacts with other immovable bodies have no physical
                     # response and can overwhelm small dynamic contacts.

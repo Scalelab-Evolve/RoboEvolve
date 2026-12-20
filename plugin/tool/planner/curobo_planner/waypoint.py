@@ -8,6 +8,11 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 import numpy as np
 
+
+class WaypointPlanningError(ValueError):
+    """No feasible IK solution or timing exists for the requested path."""
+
+
 def _origin_matrix(element) -> np.ndarray:
     """URDF origin: translation, then fixed-axis roll, pitch, yaw."""
     matrix = np.eye(4)
@@ -157,7 +162,7 @@ class KinematicChain:
                 damping = min(damping * 10.0, 1e3)
         if np.linalg.norm(error) < max(tolerance, 1e-6):
             return q
-        raise ValueError(f"IK did not reach the waypoint: residual {np.linalg.norm(error):.3e}")
+        raise WaypointPlanningError(f"IK did not reach the waypoint: residual {np.linalg.norm(error):.3e}")
 
     def solve_bounded(self, target, seed, ee_to_tcp, *, max_joint_delta, tolerance):
         """Fit a TCP pose inside a hard joint displacement bound for contact control."""
@@ -179,7 +184,7 @@ class KinematicChain:
         position_error = np.linalg.norm(result.fun[:3])
         rotation_error = np.linalg.norm(result.fun[3:6]) / .2
         if position_error > tolerance[0] or rotation_error > tolerance[1]:
-            raise ValueError(f"Bounded IK residual {position_error:.4g} m, {rotation_error:.4g} rad")
+            raise WaypointPlanningError(f"Bounded IK residual {position_error:.4g} m, {rotation_error:.4g} rad")
         return result.x
 
 
@@ -272,13 +277,13 @@ def retime_joint_path(waypoints, max_velocity, max_acceleration, dt: float, *, h
         # Along the boundary of the reachable set the interval shrinks to a point, and rounding in the
         # bound lines (amplified by their slope) may invert it slightly. Beyond that the path is infeasible.
         if high < low - 1e-9 * (1.0 + steepest):
-            raise ValueError("Joint path cannot be traversed within the velocity and acceleration limits")
+            raise WaypointPlanningError("Joint path cannot be traversed within the velocity and acceleration limits")
         # The upper bound carries the reachable set; taking it keeps the next speed inside that set.
         u[index] = high
         x[index + 1] = min(max(0.0, x[index] + 2.0 * delta * u[index]), reachable[index + 1])
     speed = np.sqrt(x)
     if np.any(speed[:-1] + speed[1:] <= 0):
-        raise ValueError("Joint path retiming stalled at zero path speed")
+        raise WaypointPlanningError("Joint path retiming stalled at zero path speed")
     times = np.r_[0.0, np.cumsum(2.0 * delta / (speed[:-1] + speed[1:]))]
     duration = float(times[-1])
 

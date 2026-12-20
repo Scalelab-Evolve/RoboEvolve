@@ -72,11 +72,9 @@ class EngineContext:
             system.reset()
         return self
 
-    def step(self, *, single=False):
-        result = self.physics.step(single=True) if single else self.physics.step()
-        for system in self.particle_systems.values():
-            system.step(result.simulated_dt)
-        return result
+    def step(self, *, steps=None, single=False, pre_step=None, post_step=None):
+        """The scene supplies actor hooks. Registered geometry is never integrated here."""
+        return self.physics.step(steps=steps, single=single, pre_step=pre_step, post_step=post_step)
 
     def reset(self, env_ids=None, *, state=None):
         result = self.physics.reset(env_ids, state=state)
@@ -95,10 +93,14 @@ class EngineContext:
         if self._render_frame is not None:
             return self._render_frame()
 
-    def capture(self, renderer, requests, *, physics_step_count: int = 0):
-        """Sample images without advancing physics or refreshing other frontends."""
+    def prepare_capture(self):
+        """Publish dynamic geometry on the scene thread before taking a snapshot."""
         if self._prepare_capture is not None:
             self._prepare_capture()
+
+    def capture(self, renderer, requests, *, physics_step_count: int = 0):
+        """Sample images without advancing physics or refreshing other frontends."""
+        self.prepare_capture()
         return renderer.capture(requests, physics_step_count=physics_step_count)
 
     def close(self):

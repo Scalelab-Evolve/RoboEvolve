@@ -9,8 +9,12 @@ def task_runtime_profile(task):
     """Return the preset name without importing a native task module."""
     if not isinstance(task, str):
         return None
-    if re.match(r"kitchen\.[ABC]_", task):
+    if task.startswith("lab."):
+        return "lab"
+    if re.match(r"supermarket\.[ABC]_", task):
         return "supermarket"
+    if task.startswith("kitchen."):
+        return "kitchen"
     return None
 
 

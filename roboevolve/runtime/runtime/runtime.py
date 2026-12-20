@@ -21,7 +21,7 @@ import threading
 import sys
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Callable, Mapping
-from roboevolve.utils.config import config_node, config_values
+from roboevolve.utils.config import config_values
 
 from roboevolve.interface import ActionCommand, Interaction, Pause, Reset, UpdateResetState, SetBackground, Wait, DrawFrames, CreateScene, ReplaceScene, PlaceScene, CameraRequest, AttachParticles, ReleaseParticles
 from roboevolve.interface.action_manager import ActionManager
@@ -30,6 +30,7 @@ from roboevolve.observation.observation import Observation, _copy
 from roboevolve.observation.utils.transport import ObservationRequest, ObservationResponse
 
 if TYPE_CHECKING:
+    from .runtime_manager import RuntimeCfg
     from roboevolve.scene.scene import BaseScene as BaseSceneType
     from roboevolve.scene.scene import EnvBuilder as EnvBuilderType
     from roboevolve.scene.scene import WorldCfg as WorldCfgType
@@ -72,9 +73,12 @@ class _CommandObservation(Observation):
         self._keys = tuple(keys)
         self._fetch = fetch
 
+    def permits(self, keys):
+        return set(keys).issubset(self._allowed_keys)
+
     def read_many(self, keys, world_ids=None, env_ids=None, *, target_device=None):
         keys = tuple(dict.fromkeys(keys))
-        if set(keys) - self._allowed_keys:
+        if not self.permits(keys):
             raise PermissionError("Field outside command observation selection")
         world = self.metadata["world_id"]
         if world_ids is not None:
@@ -413,7 +417,13 @@ class Runtime:
 
     def step(self) -> "WorldStateType":
         self._require_manual_mode()
-        return self._require_world().step()
+        world = self._require_world()
+        try:
+            return world.step()
+        except BaseException:
+            if getattr(world, "phase", None) == "recovery_required":
+                self.phase = "recovery_required"
+            raise
 
     @property
     def mode(self) -> RuntimeMode:
@@ -562,15 +572,15 @@ class Runtime:
             if world.sim.is_stopped():
                 raise RuntimeCancelled("Simulation stopped")
 
-        def step(label, *, physical_wait=None):
+        def step(label, *, wait=None):
             check_alive()
             self._wait_for_play()
-            if physical_wait is not None:
+            if wait is not None and wait.physical:
                 world.step(single=True)
             else:
                 world.step()
             if on_state is not None:
-                on_state(physical_wait)
+                on_state(wait)
             if on_frame is not None:
                 on_frame(label)
 
@@ -588,6 +598,8 @@ class Runtime:
 
             if isinstance(command, CommandBatch):
                 actions = [c for c in command.commands if isinstance(c, ActionCommand)]
+                if any(isinstance(c, Wait) and c.final for c in command.commands):
+                    raise ValueError("Final waits require a separate round")
                 if any(isinstance(c, Wait) and c.physical for c in command.commands):
                     raise ValueError("Physical waits require a separate round")
                 if len(actions) > 1:
@@ -699,7 +711,7 @@ class Runtime:
                         world.reset(ids)
                 elif isinstance(command, Wait):
                     for index in range(command.steps):
-                        step(f"wait:{index:04d}", physical_wait=command if command.physical else None)
+                        step(f"wait:{index:04d}", wait=command if command.physical or command.final else None)
                 elif isinstance(command, DrawFrames):
                     if on_draw_frames is None:
                         raise RuntimeError("DrawFrames requires an on_draw_frames renderer")
@@ -710,7 +722,9 @@ class Runtime:
                 else:
                     world.apply_interaction(command)
                     step(type(command).__name__)
-            return self._command_snapshot(keys, on_state, command)
+            # Final waits already published every control tick, including the last.
+            notify = None if isinstance(command, Wait) and command.final else on_state
+            return self._command_snapshot(keys, notify, command)
 
         self._command_loop_active = True
         pending = None
@@ -731,6 +745,8 @@ class Runtime:
                         continue
                     pending.reply.set_result(consume(pending.command))
                 except BaseException as exc:
+                    if getattr(world, "phase", None) == "recovery_required":
+                        self.phase = "recovery_required"
                     pending.reply.set_exception(exc)
                     # Native execution errors require recovery; never accept another command.
                     raise
@@ -934,6 +950,8 @@ class Runtime:
             raise BaseExceptionGroup("Runtime close failed", errors)
 
     def _require_world(self) -> "BaseSceneType":
+        if self.phase == "recovery_required":
+            raise RuntimeError("Runtime suspended after a failed step. Unload the world before continuing.")
         if self.scene is None:
             raise RuntimeError("No BaseScene has been created.")
         return self.scene

@@ -174,6 +174,9 @@ class BarcodeScannerCfg:
 class BarcodeScanner:
     """Decode each sampled frame once. Only the last successful reading persists."""
 
+    # Decode and draw the reticle in data after native capture on the owner thread.
+    prefetch_native_rgb = True
+
     def __init__(self, native, config):
         self.native = native
         self.cfg = replace(

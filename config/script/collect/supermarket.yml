@@ -3,16 +3,16 @@ defaults:
   - dataset@data: supermarket
   - _self_
 
-task: kitchen.A_get_drink
+task: supermarket.A_get_drink
 tasks:
-  - kitchen.A_get_drink
-  - kitchen.A_sort_drinks
-  - kitchen.A_restock_shelf
-  - kitchen.A_transfer_crate
-  - kitchen.A_scan_checkout
-  - kitchen.B_get_drink
-  - kitchen.B_rotate_shelf_stock
-  - kitchen.B_scan_inventory
-  - kitchen.C_get_dated_product
-  - kitchen.C_open_freezer_get_drink
+  - supermarket.A_get_drink
+  - supermarket.A_sort_drinks
+  - supermarket.A_restock_shelf
+  - supermarket.A_transfer_crate
+  - supermarket.A_scan_checkout
+  - supermarket.B_get_drink
+  - supermarket.B_rotate_shelf_stock
+  - supermarket.B_scan_inventory
+  - supermarket.C_get_dated_product
+  - supermarket.C_open_freezer_get_drink
 num_envs: 1

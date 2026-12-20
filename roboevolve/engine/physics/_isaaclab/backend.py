@@ -35,32 +35,42 @@ class IsaacLabPhysics(PhysicsBackend):
         # The launcher/SimulationContext already initialized the manager and model.
         # Reinitializing either here would destroy existing asset and sensor views.
         self.sim.physics_manager.set_decimation(self.decimation)
+        self._native_steps = self.decimation
+
+    def _set_native_steps(self, count):
+        # Newton invalidates the CUDA graph even when given the same count.
+        if count != self._native_steps:
+            self.sim.physics_manager.set_decimation(count)
+            self._native_steps = count
 
     def _step(self) -> StepResult:
-        return self._step_decimated(self.decimation)
+        return self._step_sequence(self.decimation, None, None)
 
-    def _step_single(self) -> StepResult:
-        manager = self.sim.physics_manager
-        manager.set_decimation(1)
+    def _step_sequence(self, steps, pre_step, post_step):
+        hooked = pre_step is not None or post_step is not None
+        folded = not hooked and self._native_handles_decimation()
+        native_steps = steps if folded else 1
+        dt = self.physics_dt * native_steps
+        previous = self._native_steps
+        if hooked or folded:
+            self._set_native_steps(native_steps)
         try:
-            return self._step_decimated(1)
+            for _ in range(steps // native_steps):
+                if pre_step is not None:
+                    pre_step(self.physics_dt)
+                self.scene.write_data_to_sim()
+                self.sim.step(render=False)
+                if not self.sim.is_playing():
+                    raise RuntimeError("Simulation stopped before the control frame completed")
+                self._after_native_step()
+                self.scene.update(dt=dt)
+                if post_step is not None:
+                    post_step(self.physics_dt)
         finally:
-            manager.set_decimation(self.decimation)
-
-    def _step_decimated(self, decimation) -> StepResult:
-        # This can change with the set of actuators; do not cache it at startup.
-        folded = self._native_handles_decimation()
-        calls = 1 if folded else decimation
-        update_dt = self.physics_dt * decimation if folded else self.physics_dt
-        for _ in range(calls):
-            # Eager actuators need fresh state and a write on every physical step.
-            self.scene.write_data_to_sim()
-            self.sim.step(render=False)
-            if not self.sim.is_playing():
-                raise RuntimeError("Simulation stopped before the control frame completed")
-            self._after_native_step()
-            self.scene.update(dt=update_dt)
-        return StepResult(decimation, self.physics_dt * decimation)
+            # One-off manual steps must leave the preceding native mode intact.
+            if steps != self.decimation:
+                self._set_native_steps(previous)
+        return StepResult(steps, self.physics_dt * steps)
 
     def _native_handles_decimation(self) -> bool:
         return self.sim.physics_manager.handles_decimation()

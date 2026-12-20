@@ -134,8 +134,8 @@ class AlphacoreRobotPhysics(AlphacorePhysics):
             raise ValueError('Robot debug scene requires an IPC scene data source')
         self._scene_data = CombinedSceneData((self._scene_data, self.robot), check_ready=self._require_ready)
 
-    def _step(self):
-        result = super()._step()
+    def _advance(self, steps):
+        result = super()._advance(steps)
         self.robot.advance(result.simulated_dt)
         return result
 

@@ -34,7 +34,7 @@ GUN_ROTATION = (0., 0., -.95226269, .30527983)
 BEFORE_SCAN = ("scan", "left_held", "right_held", "read")
 
 
-@task("kitchen.A_scan_checkout", category="tabletop")
+@task("supermarket.A_scan_checkout", category="tabletop")
 class A_ScanCheckout(BaseSupermarketTask):
     policy_available_entity = (
         "robot/robot",
@@ -99,11 +99,9 @@ class A_ScanCheckout(BaseSupermarketTask):
     def instruction(self, env_id):
         product = ITEMS[self.episodes[env_id]][0]
         return (
-            "You are at checkout B in the supermarket. Look around the counter for a bag of rice, "
-            "boxed bread, a handheld scanner on a stand, and an open orange carton. "
-            "You can move either arm to get wrist-camera images while you explore. "
-            f"Pick up the {product} with your left hand and scan its barcode with the scanner in your right hand. "
-            "Return the scanner to its stand, then take the product with your right hand and place it in the orange carton."
+            f"Hold the {product} in your left hand and scan its barcode with the scanner in your right hand. "
+            "Return the scanner to its stand, then take the product with your right hand and release it "
+            "in the orange carton. Leave the product and scanner stable."
         )
 
     def resample_episode(self, rng, layout):

@@ -35,6 +35,16 @@ class PlanningFailure:
     frames: tuple[PlanningFrame, ...] = field(default=(), repr=False)
 
 
+class PlanningError(RuntimeError):
+    """A synchronous tool returned a planning failure without an executable action."""
+
+    def __init__(self, tool, failure, *, generator=False):
+        self.tool = tool
+        self.failure = failure
+        suffix = " without replay" if generator else ""
+        super().__init__(f"{tool} failed{suffix}: {failure}")
+
+
 class PlanningSuspended(Exception):
     """Transfer a failed calculation to the scheduler; never replay it on Continue."""
     def __init__(self, failure):

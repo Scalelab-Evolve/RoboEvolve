@@ -1,0 +1,25 @@
+defaults:
+  - ../world@worlds.kitchen: aloha_scene
+  - "../plugin/dataset@plugin_manager.module_options[plugin.dataset]": lerobo
+  - _self_
+
+runtime_manager:
+  use_ray: false
+  device_capacity: 1
+
+worlds:
+  kitchen:
+    task: kitchen.A_place_ingredient
+    scene:
+      env_spacing: 12.0
+
+plugin_manager:
+  module_options:
+    plugin.dataset:
+      datasets:
+        frames:
+          keys: ${worlds.kitchen.persistence.keys}
+          options:
+            task: ${worlds.kitchen.task}
+            robot_type: aloha-agilex-mobile
+            fps: 30

@@ -125,7 +125,7 @@ def sample_stock(rng, assets_root=ASSET_ROOT):
                              front_by_rear.get(target))
 
 
-@task("kitchen.C_get_dated_product", category="mobile")
+@task("supermarket.C_get_dated_product", category="mobile")
 class C_GetDatedProduct(BaseSupermarketTask):
     policy_available_entity = (
         "robot/robot",
@@ -147,13 +147,10 @@ class C_GetDatedProduct(BaseSupermarketTask):
         episode = self.episodes[env_id]
         wanted = episode.products[episode.target]
         return (
-            "You are beside a three-tier supermarket shelf. Move along the aisle to find the product "
-            "and read the production dates on the packages. Each depth pair holds two of the same product, "
-            "with the earlier production date closer to the aisle. "
-            f"Take the {wanted.label} with production date {wanted.date} off the shelf and keep holding it "
-            "with the entire item past the shelf front. Keep the other goods in their original poses. "
-            "For a rear target, hold the front item with one arm and retrieve the target with the other. "
-            "Then put the front item back upright in its original slot and release it while still holding the target."
+            f"Take the {wanted.label} with production date {wanted.date} off the shelf and hold it "
+            "entirely past the shelf front. For a rear target, hold the front item with one arm while "
+            "retrieving the target with the other. Return the front item upright to its original slot "
+            "and release it while still holding the target. Leave all other goods in their original poses."
         )
 
     def configure_world(self, cfg):

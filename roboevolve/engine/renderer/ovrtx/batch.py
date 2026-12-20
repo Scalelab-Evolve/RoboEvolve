@@ -21,10 +21,12 @@ def groups(keys, mode):
     return list(batches.values())
 
 
-def configure_product(prim, quality):
+def configure_product(prim, quality, extra_transmission_bounces=0):
     """Apply the same real-time profile in Runtime and standalone benchmarks."""
     from pxr import Sdf
 
+    if type(extra_transmission_bounces) is not int or extra_transmission_bounces < 0:
+        raise ValueError("extra_transmission_bounces must be a nonnegative integer")
     for api in [
         "OmniRtxSettingsCommonAPI_1",
         "OmniRtxSettingsRtAPI_1",
@@ -40,6 +42,7 @@ def configure_product(prim, quality):
         ("rt:directLighting:samples", "UInt", 2 if quality else 1),
         ("rt:reflections:enabled", "Bool", quality),
         ("rt:refractions:enabled", "Bool", quality),
+        ("rtpt:extraSpecularAndTransmissiveBounces", "UInt", extra_transmission_bounces if quality else 0),
     ]:
         prim.CreateAttribute(
             "omni:rtx:" + attr, getattr(Sdf.ValueTypeNames, ty), custom=False

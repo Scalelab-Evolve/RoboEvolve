@@ -53,6 +53,7 @@ class ActorManager:
         self.world = world
         self.runtime = runtime
         self._actors: dict[str, BaseActor] = {}
+        self.pre_step = self.post_step = None
         self._configs: dict[str, BaseActorCfg] = {}
         # Runtime-created physics attachments.  Keys include the environment
         # because replicated actors have distinct USD prims and joints.
@@ -104,7 +105,24 @@ class ActorManager:
                 self._actors.pop(actor_name, None)
                 actor._owner = None
                 raise
+        if self._initialized:
+            self._bind_step_hooks()
         return actor
+
+    def _bind_step_hooks(self):
+        # Only overrides require a Python call. Empty groups keep native folding enabled.
+        def combine(method):
+            hooks = tuple(getattr(actor, method) for actor in self._actors.values()
+                          if getattr(type(actor), method) is not getattr(BaseActor, method))
+
+            def call(dt):
+                for hook in hooks:
+                    hook(dt)
+
+            return call if hooks else None
+
+        self.pre_step = combine("pre_physics_step")
+        self.post_step = combine("post_physics_step")
 
     def create(self, cfg: BaseActorCfg, **kwargs: Any) -> BaseActor:
         """Register one cfg during architecture construction.
@@ -148,6 +166,7 @@ class ActorManager:
 
     def remove(self, name: str, *, destroy: bool = True) -> BaseActor:
         actor = self._actors.pop(name)
+        self._bind_step_hooks()
         if (resources := getattr(self.world, "layout_manager", None)) is not None:
             resources.forget_instance_binding("actor", name)
         try:
@@ -172,7 +191,8 @@ class ActorManager:
                                 *(f"{name}/link/{link}/pose" for link in actor.link_names)))
         surfaces = tuple(f"{name}/surface_pose" for name, actor in self._actors.items() if actor.has_surface)
         particles = tuple(f'{name}/{field}/env' for name, actor in self._actors.items()
-                          if isinstance(actor, (ClothActor, FluidActor)) for field in ('particles', 'particle_velocities'))
+                          if isinstance(actor, ClothActor) or (isinstance(actor, FluidActor) and actor.has_particles)
+                          for field in ('particles', 'particle_velocities'))
         return basic + articulated + surfaces + particles
 
     def descriptions(self) -> dict[str, Any]:
@@ -282,7 +302,9 @@ class ActorManager:
                 self._actors.pop(actor.name, None)
                 actor._owner = None
                 actor.close()
+            self._bind_step_hooks()
             raise
+        self._bind_step_hooks()
         self._publish_instance_paths()
         self._initialized = True
 
@@ -487,6 +509,7 @@ class ActorManager:
         for actor in self._actors.values():
             actor._owner = None
         self._actors.clear()
+        self.pre_step = self.post_step = None
         self._configs.clear()
         for (actor_name, env_id), joint_path in tuple(self._attachments.items()):
             try:

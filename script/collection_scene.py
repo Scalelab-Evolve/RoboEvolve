@@ -40,7 +40,8 @@ def configure_collection_scene(task, world_cfg, *, sensor_config=None, backgroun
         background = world_cfg.background or {}
         use_3dgs = bool((background.get('3dgs') or {}).get('enabled', False))
         from isaaclab.sensors import CameraCfg
-        if third_view.get("enabled", False) and any(isinstance(s.native_cfg, CameraCfg) for s in builder.sensor_cfgs):
+        if (third_view.get("enabled", False) and getattr(task, "allow_third_view", True)
+                and any(isinstance(s.native_cfg, CameraCfg) for s in builder.sensor_cfgs)):
             from isaaclab.sim import PinholeCameraCfg
             from roboevolve.scene.sensor import SensorCfg
             from roboevolve.scene.sensor.sensors.camera import look_at_offset

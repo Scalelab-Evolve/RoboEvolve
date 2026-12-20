@@ -10,6 +10,7 @@ import ovstage
 import warp as wp
 from pxr import Usd, UsdGeom, UsdRender, Gf
 from batch import configure_product, grid, shared_images
+from geometry import GeometryWriter, prepare_geometry
 
 VARS = {
     "rgb": "LdrColor",
@@ -20,7 +21,7 @@ VARS = {
 }
 
 
-def products_for(scene, cameras, batches, quality):
+def products_for(scene, cameras, batches, quality, extra_transmission_bounces=0):
     scene.RemovePrim("/Render")
     products = {}
     for i, indices in enumerate(batches):
@@ -36,15 +37,17 @@ def products_for(scene, cameras, batches, quality):
             var.CreateSourceNameAttr().Set(source)
         pr.CreateOrderedVarsRel().SetTargets([name + "/" + v for v in sources])
         products[name] = (indices, width, height, cols, sources)
-        configure_product(pr.GetPrim(), quality)
+        configure_product(pr.GetPrim(), quality, extra_transmission_bounces)
     return products
 
 
-def bindings(scene, bodies, cameras):
+def bindings(scene, bodies, cameras, world_points=()):
     nodes, ids, offset, inv = [], [], [], []
     index = {path: k for k, path in enumerate(bodies)}
     for node in scene.Traverse():
         if not node.IsA(UsdGeom.Gprim):
+            continue
+        if str(node.GetPath()) in world_points:
             continue
         parent = node
         while parent and str(parent.GetPath()) not in index:
@@ -98,11 +101,12 @@ def read(outputs, products, images):
 
 
 def run(conn):
-    filename, bodies, cameras, batches, quality, cache = conn.recv()
+    filename, bodies, cameras, batches, quality, extra_bounces, cache, fixed, surfaces = conn.recv()
     images = shared_images(int(sys.argv[2]), cameras)
     scene = Usd.Stage.Open(filename)
-    products = products_for(scene, cameras, batches, quality)
-    nodes, ids, offset, inv = bindings(scene, bodies, cameras)
+    products = products_for(scene, cameras, batches, quality, extra_bounces)
+    prepare_geometry(scene, fixed, surfaces)
+    nodes, ids, offset, inv = bindings(scene, bodies, cameras, set(fixed + surfaces))
     scene.GetRootLayer().Save()
     del scene
     Path(cache).mkdir(parents=True, exist_ok=True)
@@ -114,13 +118,14 @@ def run(conn):
     ovstage.population.open_usd(stage, filename, ordinal=1)
     stage.advance_write_floor(1, ovstage.Scope.ALL).wait()
     paths = ovstage.PathDictionary(stage)
+    geometry = GeometryWriter(stage, paths)
     path_list = paths.create_path_list_from_strings(nodes)
     query = stage.query_from_path_list(path_list)
     token = paths.intern_token("omni:xform")
     ordinal = 1
     try:
         while True:
-            transforms, poses = conn.recv()
+            transforms, poses, *updates = conn.recv()
             ordinal += 1
             world = np.concatenate((transforms, poses))
             mat = offset @ world[ids].transpose(0, 2, 1) @ inv
@@ -128,6 +133,8 @@ def run(conn):
             stage.write_attribute(
                 query, token, ordinal=ordinal, tensors=data, is_array=False
             ).wait()
+            if updates:
+                geometry.write(ordinal, updates[0])
             stage.advance_write_floor(ordinal, ovstage.Scope.ALL).wait()
             read(
                 renderer.step(set(products), 1 / 30, ordinal=ordinal), products, images
@@ -136,6 +143,7 @@ def run(conn):
     except (EOFError, BrokenPipeError):
         pass
     finally:
+        geometry.close()
         query.release().wait()
         paths.destroy_path_list(path_list)
         paths.destroy()

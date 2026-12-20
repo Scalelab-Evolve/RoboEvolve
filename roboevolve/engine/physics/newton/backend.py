@@ -39,7 +39,10 @@ class NewtonPhysics(IsaacLabPhysics):
             # Publish coordinates after every physical step. An outer Python
             # loop is intentional until publication is integrated into the SDK
             # graph before all of its joint-state consumers.
-            self.sim.physics_manager.set_decimation(1)
+            self._set_native_steps(1)
+
+    def _set_native_steps(self, count):
+        super()._set_native_steps(1 if self._coordinate_sync is not None else count)
 
     def _native_handles_decimation(self) -> bool:
         return self._coordinate_sync is None and super()._native_handles_decimation()

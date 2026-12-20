@@ -39,15 +39,21 @@ class AlphacorePhysics(PhysicsBackend):
             self.solver = None
             raise
 
-    def _step(self) -> StepResult:
+    def _step(self):
+        return self._advance(self.decimation)
+
+    def _step_single(self):
+        return self._advance(1)
+
+    def _advance(self, steps) -> StepResult:
         reports = []
-        for _ in range(self.decimation):
+        for _ in range(steps):
             report = self.solver.step(dt=self.physics_dt, controls=self.controls)
             reports.append(report)
             if not report.state_committed:
                 raise RuntimeError(f"IPC did not commit the requested step: {report!r}")
         # Nonconverged but committed iterates are valid reports, not silent success.
-        return StepResult(self.decimation, self.physics_dt * self.decimation, tuple(reports))
+        return StepResult(steps, self.physics_dt * steps, tuple(reports))
 
     def _forward(self) -> None:
         # Geometry is derived lazily from accepted state. External state writes must

@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from roboevolve.runtime.runtime.world_registry import WorldRegistry, WorldSelection
 from roboevolve.observation.observation import Observation, ObservationAccessError, ObservationFrame, ObservationSource, PerceptionRouter, _copy
+from roboevolve.observation.world import WorldObservationSource
 from roboevolve.observation.utils.transport import ObservationEndpoint, ObservationRequest, ObservationResponse
 from roboevolve.observation.utils.compression import CompressedTensor, TensorTransfer
 from roboevolve.observation.utils.values import (concat_observations, is_packed_points, select_observation,
@@ -31,7 +32,7 @@ class ObservationManagerCfg:
 
 
 class ObservationManager(WorldRegistry):
-    """Route field reads to the owning Actor/Robot/Sensor manager.
+    """Route field reads to the owning World, Actor, Robot or Sensor source.
 
     A local source registered under ``actor``, ``robot`` or ``sensor`` is only
     called when a matching field is read. Remote worlds use the same request
@@ -74,6 +75,8 @@ class ObservationManager(WorldRegistry):
         result = super().register_world(world_id=world_id, world=world, components=components, env_nums=env_nums)
         self._latest[world_id] = {"state": None, "frame": None, "revision": -1, "estimated": {},
                                   "values": {}, "available_keys": None}
+        self.register_source(world_id=world_id, prefix="world", source=WorldObservationSource(
+            world_id, env_nums, lambda: self._state(world_id)))
         self._register_perception_world(world_id, env_nums)
         return result
 
@@ -369,6 +372,8 @@ class ObservationManager(WorldRegistry):
         by_world = {}
         for request in requests:
             self.get_world(request.world_id)
+            if request.world_id not in by_world:
+                self._refresh_revision(request.world_id)
             if request.revision is not None and self._transport_revision(request.world_id) != request.revision:
                 raise RuntimeError(f"Observation revision changed for world {request.world_id!r}")
             by_world.setdefault(request.world_id, []).append(request.key)
@@ -459,11 +464,12 @@ class ObservationManager(WorldRegistry):
 
     def _refresh_revision(self, world_id: str) -> None:
         latest = self._latest[world_id]
-        state = self._state(world_id)
+        state = latest["state"]
         world = self.get_world(world_id).world
         revision = world.revision if world is not None else (state.physics_step_count if state is not None else None)
         if revision is not None and revision != latest["revision"]:
-            latest["state"] = state
+            # The wire revision and the world/ fields must describe the same frame.
+            latest["state"] = getattr(world, "state", state)
             latest["revision"] = revision
             latest["values"] = {}
             latest.pop("device_values", None)
@@ -473,8 +479,6 @@ class ObservationManager(WorldRegistry):
             if not prefix or key == prefix or key.startswith(prefix + "/"):
                 info = self._sources[world_id][prefix]
                 return info["source"], {**info, "prefix": prefix}
-        if key == "world" or key.startswith("world/"):
-            return self._WorldSource(self._state(world_id)), {"estimated": False, "prefix": "world", "source_name": "_WorldSource"}
         frame = self._latest[world_id].get("frame")
         if frame is not None:
             return self._PayloadSource(self._payload(frame)), {"estimated": False, "source_name": "_PayloadSource"}
@@ -641,11 +645,6 @@ class ObservationManager(WorldRegistry):
         def read_observation(self, key: str, *, env_ids: tuple[int, ...] | None = None) -> torch.Tensor:
             value = ObservationManager._lookup(self.payload, key)
             return value if env_ids is None else ObservationManager._select(value, env_ids)
-
-    class _WorldSource(_PayloadSource):
-        def __init__(self, state: Any) -> None:
-            super().__init__({"physics_step_count": state.physics_step_count,
-                              "simulation_time": state.simulation_time, "metadata": state.metadata})
 
 
 __all__ = ["ObservationManager"]

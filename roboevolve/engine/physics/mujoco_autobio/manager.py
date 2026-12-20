@@ -69,6 +69,6 @@ class NewtonMJWarpAutobioManager(NewtonMJWarpManager):
         return _get_mujoco_solver_class()(
             model, extensions=MuJoCoExtensions(specs, pairs),
             noslip_iterations=solver_cfg.noslip_iterations, native_ccd=solver_cfg.native_ccd,
-            implicit_free_bodies=solver_cfg.implicit_free_bodies,
+            implicit_free_bodies=solver_cfg.implicit_free_bodies, arena_bytes=solver_cfg.arena_bytes,
             step_dt=cls.get_solver_dt(), **kwargs,
         )

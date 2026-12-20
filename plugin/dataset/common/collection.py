@@ -6,8 +6,6 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 import math
 
-import torch
-
 from roboevolve.configs import save_config
 from plugin.dataset.common.loading import dataset_class
 from roboevolve.observation.utils.storage import is_storable_key, validate_storage_keys, storage_metadata
@@ -19,6 +17,7 @@ class DatasetCollection:
         data = self.config["data"]
         self.every_n_steps = data["every_n_steps"]
         self.max_pending = data["max_pending"]
+        self.camera_source = None
         for name in ("every_n_steps", "max_pending"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f"data.{name} must be a positive integer")
@@ -88,7 +87,7 @@ class DatasetCollection:
                 self._failure = error
                 raise
 
-    def save(self, observation, *, world_ids=None, env_ids=None, metadata=None, force=False):
+    def save(self, observation, *, world_ids=None, env_ids=None, metadata=None, force=False, on_frame=None):
         if self._closed:
             raise RuntimeError("Dataset collection is closed")
         self._check_pending()
@@ -97,13 +96,35 @@ class DatasetCollection:
         if not force and call % self.every_n_steps:
             return None
         # Capacity is acquired before fetching/cloning large image buffers.
-        values = observation.read_many(self.keys, world_ids=world_ids, env_ids=env_ids, target_device="cpu")
+        request = None
+        keys = self.keys
+        if self.camera_source is not None and hasattr(observation, "permits") and observation.permits(keys):
+            names = [k.split("/")[1] for k in keys if k.startswith("sensor/") and k.endswith("/rgb")]
+            if names:
+                request = self.camera_source.current_camera_frame(observation.metadata, names)
+            if request is not None:
+                keys = tuple(k for k in keys if not (k.startswith("sensor/") and k.endswith("/rgb")))
+        values = observation.read_many(keys, world_ids=world_ids, env_ids=env_ids, target_device="cpu")
         data = {}
         for key, value in values.items():
             data[key] = value.detach().clone()
         frame = self._frame_index
         self._frame_index += 1
-        future = self._executor.submit(self._write, frame, data, deepcopy(storage_metadata(metadata or {})))
+        meta = deepcopy(storage_metadata(metadata or {}))
+        indices = None if env_ids is None else tuple(env_ids)
+
+        def write_frame():
+            if request is not None:
+                images = request.result()
+                for key in self.keys:
+                    if key.startswith("sensor/") and key.endswith("/rgb"):
+                        rgb = images[key.split("/")[1]]["rgb"]
+                        data[key] = rgb.clone() if indices is None else rgb[list(indices)]
+            if on_frame is not None:
+                on_frame(data)
+            return self._write(frame, data, meta)
+
+        future = self._executor.submit(write_frame)
         self._pending.append(future)
         return future
 

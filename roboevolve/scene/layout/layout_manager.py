@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import wraps
 import hashlib
 import importlib.util
 import json
@@ -287,6 +288,15 @@ class ResourceManager:
                 sys.modules[name] = module
                 try:
                     spec.loader.exec_module(module)
+                    if factory := getattr(module, "make_robot_cfg", None):
+                        # Different embodiments can share the very same USD.
+                        @wraps(factory)
+                        def make_robot_cfg(*args, **kwargs):
+                            cfg = factory(*args, **kwargs)
+                            cfg.metadata = {"embodiment": path.parent.name, **cfg.metadata}
+                            return cfg
+
+                        module.make_robot_cfg = make_robot_cfg
                 except BaseException:
                     sys.modules.pop(name, None)
                     raise
@@ -304,7 +314,7 @@ class ResourceManager:
             raise ValueError(f"Unknown background resource kind: {kind!r}")
         path = Path(res_path).expanduser()
         if not path.is_absolute():
-            folder = {"hdr": "3DGS/lighting", "3dgs": "3DGS/pointcloud", "usd": "usd"}[kind]
+            folder = {"hdr": "hdr", "3dgs": "3DGS/pointcloud", "usd": "usd"}[kind]
             root = (self.assets_root / "background" / folder).resolve()
             path = (root / path).resolve()
             if not path.is_relative_to(root):

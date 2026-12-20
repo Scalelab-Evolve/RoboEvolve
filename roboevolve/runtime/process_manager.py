@@ -105,6 +105,8 @@ class ProcessRuntimeManager:
             return f'Native runtime crashed with {signal.Signals(-status).name}; see {worker.log}'
         if worker.crash_deadline is not None:
             return f'Native runtime crashed during simulation; see {worker.log}'
+        if status is not None:
+            return f'Native runtime worker exited ({status}); see {worker.log}'
         return None
 
     def request_runtime(self, name, payload, *, timeout):

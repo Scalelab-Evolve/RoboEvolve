@@ -5,7 +5,7 @@ defaults:
   - "../plugin/tool/planner@plugins[tool.planner]": default
   - render@render: ovrtx
   - _self_
-task: kitchen.A_get_drink
+task: supermarket.A_get_drink
 device: cuda:0
 seed: 1234
 scene:

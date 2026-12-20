@@ -42,6 +42,26 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+@contextmanager
+def drain_capture_on_exit(drain):
+    """Keep a physics failure visible even if there was no frame to encode."""
+    from roboevolve.engine.physics.backend import PhysicsStepError
+
+    failure = None
+    try:
+        yield
+    except PhysicsStepError as exc:
+        failure = exc
+        raise
+    finally:
+        try:
+            drain()
+        except Exception as secondary:
+            if failure is None:
+                raise
+            failure.add_note(f"Capture cleanup also failed: {secondary!r}")
+
+
 class SessionRecording:
     """Own bounded frame delivery, live dataset writers and Session metadata."""
     def __init__(self, path, *, max_pending=4):
@@ -75,6 +95,7 @@ class SessionRecording:
         self._finished = False
         self._pending = deque()
         self._next_frame = 0
+        self.camera_sources = {}
         self._max_pending = max_pending
         self._closed = False
         self.write_metadata()
@@ -224,7 +245,12 @@ class SessionRecording:
             cfg = self.worlds[instance]
             keys = cfg['persistence']['resolved_keys']
             env_ids = tuple(row['env_id'] for row in rows)
-            values = observation.read_many(keys, world_ids=(world_id,), env_ids=env_ids, target_device='cpu')
+            camera = self.camera_sources.get(world_id)
+            rgb = tuple(k for k in keys if k.startswith("sensor/") and k.endswith("/rgb"))
+            request = camera.submit_rgb([k.split("/")[1] for k in rgb]) if camera and rgb else None
+            if request is not None:
+                keys = [k for k in keys if k not in rgb]
+            values = observation.read_many(keys, world_ids=(world_id,), env_ids=env_ids, target_device='cpu') if keys else {}
             validate_storage_data(values)
             data = {key: value.detach().cpu().clone() for key, value in values.items()}
             for row in rows:
@@ -236,6 +262,8 @@ class SessionRecording:
             state = next(w for w in metadata['worlds'] if w['world_id'] == world_id)
             partitions[world_id] = {'data': data, 'rows': rows,
                 'state': {key: state[key] for key in ('world_id', 'physics_step_count', 'simulation_time', 'revision') if key in state}}
+            if request is not None:
+                partitions[world_id]["pending_rgb"] = request, rgb, env_ids
         frame = {'frame_index': self._next_frame, 'capture_time': now(), 'observations': partitions}
         self._pending.append(self._executor.submit(self._write_frame, frame))
         self._next_frame += 1
@@ -244,6 +272,13 @@ class SessionRecording:
     def _write_frame(self, frame):
         if self._failure is not None:
             raise RuntimeError('Session dataset writer previously failed') from self._failure
+        for partition in frame['observations'].values():
+            pending = partition.pop("pending_rgb", None)
+            if pending is not None:
+                request, keys, env_ids = pending
+                images = request.result()
+                for key in keys:
+                    partition["data"][key] = images[key.split("/")[1]][list(env_ids)]
         for name, writer in self._writers.items():
             try:
                 selected = select_frame(frame, self.dataset_specs[name])

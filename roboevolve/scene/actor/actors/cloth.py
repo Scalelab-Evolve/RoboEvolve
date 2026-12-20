@@ -1,4 +1,4 @@
-"""Cloth actor facade; the engine owns particle integration and reset."""
+"""Cloth actor facade; the actor advances particles and the engine owns reset."""
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -71,6 +71,9 @@ class ClothActor(BaseActor):
             origins=origins, collider_poses=self.collisions.poses, max_dt=self.cfg.max_dt)
         world.engine.register_particles(self.name, self.system)
         return self
+
+    def post_physics_step(self, dt: float) -> None:
+        self.system.step(dt)
 
     def get_poses(self, env_ids=None, *, frame='world'):
         ids = self._ids(env_ids)

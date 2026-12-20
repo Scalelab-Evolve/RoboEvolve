@@ -1246,9 +1246,21 @@ class BaseScene(ManagerBasedEnv):
                 self._apply_interaction(interaction)
             substeps = 1 if single else self.cfg.decimation
             self.robot_manager.pre_physics_step(float(self.cfg.sim.dt) * substeps)
-            result = self.engine.step(single=True) if single else self.engine.step()
-            self._physics_step_count += result.physics_steps
-            self._simulation_time += result.simulated_dt
+            pre = self.actor_manager.pre_step
+            post = self.actor_manager.post_step
+            if pre is None and post is None:
+                result = self.engine.step(steps=substeps)
+                self._physics_step_count += result.physics_steps
+                self._simulation_time += result.simulated_dt
+            else:
+                def publish_step(dt):
+                    # An actor reading the scene clock sees this completed solve.
+                    self._physics_step_count += 1
+                    self._simulation_time += dt
+                    if post is not None:
+                        post(dt)
+
+                result = self.engine.step(steps=substeps, pre_step=pre, post_step=publish_step)
 
             if self.cfg.render_on_step:
                 self.engine.render()
@@ -1258,6 +1270,8 @@ class BaseScene(ManagerBasedEnv):
             self.sensor_manager.update(control_dt)
             self.action_manager.finish_step(self.world_id, 1)
             self.sensor_manager.begin_frame(self.state)
+            if hasattr(self.sensor_manager, "prefetch_rgb"):
+                self.sensor_manager.prefetch_rgb()
             self._update_observation()
             self._revision += 1
             return self.state

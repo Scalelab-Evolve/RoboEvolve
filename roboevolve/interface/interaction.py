@@ -165,13 +165,16 @@ class CommandBatch(Interaction):
 
 
 class Wait(Interaction):
-    """Hold existing targets for control frames or publish each individual physical step."""
-    def __init__(self, steps: int = 1, *, physical: bool = False) -> None:
+    """Hold targets for control frames. Final checks use this same control cadence."""
+    def __init__(self, steps: int = 1, *, physical: bool = False, final: bool = False) -> None:
+        if physical and final:
+            raise ValueError("Final waits require control steps")
         if type(steps) is not int or steps < 0:
             raise ValueError("Wait.steps must be a nonnegative integer")
         _init_interaction(self, "runtime", InteractionKind.RUNTIME, None, {})
         object.__setattr__(self, "steps", steps)
         object.__setattr__(self, "physical", physical)
+        object.__setattr__(self, "final", final)
 
 
 class DrawFrames(Interaction):

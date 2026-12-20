@@ -20,4 +20,4 @@ tests/
 test/
 
 # Local task controllers
-/task/supermarket/expert/
+/task/*/expert/

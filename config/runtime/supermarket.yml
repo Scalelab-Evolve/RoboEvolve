@@ -9,7 +9,7 @@ runtime_manager:
 
 worlds:
   supermarket:
-    task: kitchen.A_get_drink
+    task: supermarket.A_get_drink
     scene:
       num_envs: 1
       env_spacing: 18.0

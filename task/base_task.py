@@ -35,7 +35,7 @@ DEFAULT_OBSERVATION_KEYS = (
 
 ALOHA_POLICY_KEYS = (
     "view/description", "view/arms", "view/kinematics",
-    "robot/robot/qpos", "robot/robot/qvel", "robot/robot/target_qpos",
+    "robot/robot/embodiment", "robot/robot/qpos", "robot/robot/qvel", "robot/robot/target_qpos",
     "robot/robot/chassis/pose",
     *(f"robot/robot/link/{link}/pose" for link in ("fl_base_link", "fl_link6", "fr_base_link", "fr_link6")),
     *(f"sensor/{name}/{field}" for name in ("head_camera", "left_camera", "right_camera")
@@ -45,7 +45,7 @@ ALOHA_POLICY_KEYS = (
 
 LAB_POLICY_KEYS = (
     "view/description", "view/arms", "view/kinematics",
-    "robot/*/qpos", "robot/*/qvel", "robot/*/target_qpos", "robot/*/link/*/pose",
+    "robot/*/embodiment", "robot/*/qpos", "robot/*/qvel", "robot/*/target_qpos", "robot/*/link/*/pose",
     *(f"sensor/{name}/rgb" for name in (
         "head_camera", "left_camera", "right_camera", "wrist_camera", "review_camera", "overview",
         "pick_row_camera", "sampling_view", "rearrangement_view", "process_view",
@@ -107,7 +107,7 @@ class TaskSession(Session):
 @dataclass
 class TaskCfg(WorldCfg):
     application: str | None = None
-    task: str = "kitchen.A_get_drink"
+    task: str = "supermarket.A_get_drink"
     episode_ids: list[Any] | None = None
     task_options: dict[str, Any] = field(default_factory=dict)
     session_options: dict[str, Any] = field(default_factory=dict)

@@ -75,6 +75,8 @@ class SessionInterpreter:
 
     def _validate_batch_interaction(self, command, session, env_ids):
         from roboevolve.interface import Pause, Wait, DrawFrames, CreateScene, ReplaceScene, PlaceScene, Sync
+        if isinstance(command, Wait) and command.final and self.scheduler is not None:
+            raise ValueError("Final waits require an unscheduled Session command")
         if isinstance(command, Wait) and command.physical and self.scheduler is not None:
             raise ValueError("Physical waits require an unscheduled Session command")
         if isinstance(command, (Pause, Wait, Sync)):
@@ -149,7 +151,7 @@ class SessionInterpreter:
             if isgenerator(result):
                 self.observation, result = self._drive(result, self.observation, submit, session, call)
                 if self._failed(result):
-                    raise RuntimeError(f"{call.tool} failed without replay: {result}")
+                    raise PlanningError(call.tool, result, generator=True)
                 break
             if not self._failed(result):
                 if isinstance(result, (ActionCommand, Interaction)):
@@ -168,7 +170,7 @@ class SessionInterpreter:
                         self.observation = self._submit(submit, frames, session, call)
                 break
             if not session.debug:
-                raise RuntimeError(f"{call.tool} failed: {result}")
+                raise PlanningError(call.tool, result)
             self.status = "failed"
             if getattr(result, "frames", ()):
                 frames = self.plugin_manager.invoke("debug.draw_frames", {

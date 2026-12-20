@@ -15,6 +15,8 @@ class MuJoCoAutobioSolverCfg(MJWarpSolverCfg):
     enable_multiccd: bool = True
     nconmax: int = 4096
     njmax: int = 8192
+    # CPU mj_forward during conversion uses a separate arena from the Warp buffers.
+    arena_bytes: int | None = None
     noslip_iterations: int = 2
     native_ccd: bool = False
     jacobian: str = "dense"
@@ -33,5 +35,7 @@ class MuJoCoAutobioSolverCfg(MJWarpSolverCfg):
         from .options import validate_options
 
         validate_options(self.noslip_iterations, self.native_ccd, self.to_dict())
+        if self.arena_bytes is not None and (type(self.arena_bytes) is not int or self.arena_bytes <= 0):
+            raise ValueError("arena_bytes must be a positive integer or None")
         if isinstance(self.joint_armature, bool) or not isfinite(self.joint_armature) or self.joint_armature < 0:
             raise ValueError("joint_armature must be finite and nonnegative")

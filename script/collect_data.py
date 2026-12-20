@@ -61,7 +61,7 @@ def build_parser():
     parser.add_argument("--dataset", help="Override dataset@data (base, hdf5, lerobo, or a custom variant)")
     parser.add_argument("--background", help="Override background@background (hdr or 3dgs)")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="Override a nested config value")
-    parser.add_argument("--task", help="Registered task name, e.g. kitchen.A_get_drink")
+    parser.add_argument("--task", help="Registered task name, e.g. supermarket.A_get_drink")
     parser.add_argument("--program", metavar="MODULE:FUNCTION",
                         help="Local controller called as function(task, session, **session_options). "
                              "By default the scene advances 30 steps without robot commands.")
@@ -85,7 +85,7 @@ def build_parser():
     parser.add_argument("--planner-ik-batch-size", type=int,
                         help="Legacy alias when batch_size is absent; prefer --planner-batch-size")
     parser.add_argument("--trajectory-dir", type=Path)
-    parser.add_argument("--record-through-completion", action="store_true",
+    parser.add_argument("--record-through-completion", action=argparse.BooleanOptionalAction, default=True,
                         help="Keep recording until the Session ends, including motion after an absorbing success check")
     parser.add_argument("--report", type=Path, help="Write task results and final state to JSON")
     parser.add_argument("--headless", action="store_true")
@@ -334,6 +334,10 @@ def prepare_session(manager, instance_id, task_name, cfg, *, task_options=None,
         cfg.scene.env_spacing = env_spacing
     from script.collection_scene import configure_collection_scene
     configure_collection_scene(task, cfg, sensor_config=sensor_config, background_config=background_config)
+    # Runtime presets are applied before this final, owner-local recording choice.
+    if (getattr(cfg, "render", {}).get("backend") == "ovrtx" and cfg.render.get("pipeline", True)
+            and task_cfg is not None and task_cfg.launch.get("headless", False)):
+        cfg.render_on_step = False
     if configure_task is not None:
         configure_task(task, cfg)
     bound = []
@@ -361,7 +365,7 @@ def prepare_session(manager, instance_id, task_name, cfg, *, task_options=None,
     return task, session
 
 
-def check_step_callback(manager, instance_id, *, plugin_manager=None):
+def check_step_callback(manager, instance_id, *, plugin_manager=None, final_env_ids=None):
     """Application-owned check progression after each published simulation state."""
     from plugin.check import CheckManager
     from roboevolve.interface import Reset, Wait
@@ -387,9 +391,17 @@ def check_step_callback(manager, instance_id, *, plugin_manager=None):
         observation = observation.with_metadata({
             "world_id": world.world_id, "revision": observations.revision(world.world_id),
             "physics_step": world.state.physics_step_count})
-        # The application samples final scores on physical settling ticks only.
-        operation = "check.finish_step" if isinstance(command, Wait) and command.physical else "check.step"
-        plugins.invoke(operation, args, observation)
+        # A shared control frame can contain both active and submitting lanes.
+        # Each row uses exactly one check path for this revision.
+        finishing = final_env_ids() if final_env_ids and not isinstance(command, Reset) else ()
+        if finishing:
+            active = tuple(i for i in range(world.cfg.scene.num_envs) if i not in finishing)
+            if active:
+                plugins.invoke("check.step", {**args, "env_ids": active}, observation)
+            plugins.invoke("check.finish_step", {**args, "env_ids": finishing}, observation)
+        else:
+            operation = "check.finish_step" if isinstance(command, Wait) and command.final else "check.step"
+            plugins.invoke(operation, args, observation)
 
     return step_checks
 
@@ -402,7 +414,7 @@ def observe_scene(session, *, steps=30):
 def execute_session(manager, instance_id, task, session, *, on_frame=None, allowed_interactions=None,
                     program=None, stop_event=None, batch=False, scheduled=None, on_suspended=None, on_idle=None,
                     on_state=None, terminate_failed_envs=False, on_env_failed=None, result_context=None,
-                    plugin_manager=None, shuffle=False, lazy_observations=False):
+                    plugin_manager=None, shuffle=False, lazy_observations=False, final_hold=False):
     """Own the interpreter and Session worker; Kit consumes commands on this thread."""
     from roboevolve.runtime.session import SessionInterpreter
     from plugin.skill.debug_frames import FrameRenderer
@@ -423,14 +435,26 @@ def execute_session(manager, instance_id, task, session, *, on_frame=None, allow
 
     def interpret_session():
         try:
-            completed.set_result(interpreter.execute(
+            result = interpreter.execute(
                 session, observation=observation,
                 submit=partial(manager.submit, instance_id=instance_id),
                 initialize=partial(task.execute_reset_session, shuffle=True) if shuffle else task.execute_reset_session,
                 program=observe_scene if program is None else program,
                 batch=batch and program is not None,
                 scheduled=scheduled, on_suspended=on_suspended,
-                terminate_failed_envs=terminate_failed_envs, on_env_failed=on_env_failed))
+                terminate_failed_envs=terminate_failed_envs, on_env_failed=on_env_failed)
+            if final_hold and result.get("status") == "completed":
+                from roboevolve.interface import Wait
+
+                states = result.get("env_states", {})
+                if not states or "completed" in states.values():
+                    # The scheduler has joined all controllers. Hold their targets once
+                    # for the whole world, keeping failed rows out of the recording.
+                    cfg = manager.runtimes[instance_id].world.cfg
+                    steps = round(1 / (float(cfg.sim.dt) * int(cfg.decimation)))
+                    result["observation"] = manager.submit(Wait(steps, final=True), instance_id=instance_id)
+                    result["final_check_steps"] = steps
+            completed.set_result(result)
         except BaseException as exc:
             completed.set_exception(exc)
         finally:
@@ -632,6 +656,10 @@ def _run(args, recorder, *, owner=None):
             if hasattr(owner, 'configuration_snapshot'):
                 recorder.sync(owner)
             save_data = True
+            if hasattr(getattr(world, "sensor_manager", None), "submit_rgb") and hasattr(recorder, "camera_sources"):
+                recorder.camera_sources[session.world_id] = world.sensor_manager
+                if cfg.render.get("backend") == "ovrtx" and cfg.render.get("pipeline", True):
+                    command_options["lazy_observations"] = True
             observation = manager.observation_manager.create_observation(world_ids=(session.world_id,))
             recording_mask = torch.ones(cfg.scene.num_envs, dtype=torch.bool)
             recorded_episodes = torch.full((cfg.scene.num_envs,), -1, dtype=torch.long)
@@ -674,19 +702,18 @@ def _run(args, recorder, *, owner=None):
                 episodes = torch.tensor(tuple(map(itemgetter("episode_id"), rows)), dtype=torch.long)
                 active = (recording_mask[env_ids] | recorded_episodes[env_ids].ne(episodes))
                 active &= ~torch.isin(env_ids, torch.tensor(tuple(failed_envs), dtype=torch.long))
-                if task.check is not None:
+                through_completion = getattr(args, "record_through_completion", True)
+                if task.check is not None and not through_completion:
                     checked = manager.plugin_manager.invoke("check.result", {
                         "world_id": session.world_id, "env_ids": session.env_ids, "name": task.check.name})
                     successful[checked_envs] = (torch.as_tensor(checked.success, dtype=torch.bool, device="cpu")
                                               & torch.as_tensor(checked.terminated, dtype=torch.bool, device="cpu"))
                 if hasattr(owner, 'configuration_snapshot'):
                     recorder.sync(owner)
-                recorder.progress(checks=({task.check.name: asdict(checked)} if task.check is not None else {}),
+                recorder.progress(checks=({task.check.name: asdict(checked)} if task.check is not None and not through_completion else {}),
                                   rows=rows, states=metadata['worlds'], check_env_ids=session.env_ids)
-                # Keep the first terminal-success frame, including off-cadence
-                # success, without adding extra frames to its unfinished peers.
+                # Full recordings keep a fixed cadence through the final action.
                 sample_due = (len(history)-1) % args.data["every_n_steps"] == 0
-                through_completion = getattr(args, "record_through_completion", False)
                 save_mask = active & (sample_due | (successful[env_ids] & (not through_completion)))
                 recording_mask[env_ids] = active if through_completion else active & ~successful[env_ids]
                 recorded_episodes[env_ids] = episodes
@@ -715,9 +742,12 @@ def _run(args, recorder, *, owner=None):
             terminate_failed_envs=True,
             on_env_failed=fail_episode,
             result_context=result_context,
+            final_hold=task.check is not None and getattr(args, "record_through_completion", True),
             **command_options,
         )
         result = manager.execute_world(instance_id, **execution_options)
+        if "final_check_steps" in result:
+            report["final_check_steps"] = result["final_check_steps"]
         completed = result.get("status") == "completed"
         check = task.check
         checks = {} if check is None else {
@@ -741,9 +771,14 @@ def _run(args, recorder, *, owner=None):
             }
             report_keys = tuple(key for key in session.observation_keys
                                 if key not in camera_buffers and is_storable_key(key))
+            # The command channel has closed. Read the final world on its owner thread.
+            final = result["observation"]
+            if command_options.get("lazy_observations"):
+                final = manager.observation_manager.create_observation(
+                    world_ids=(session.world_id,), allowed_keys=report_keys, admin=False)
             report["final_observation"] = {
                 key: value.cpu().tolist()
-                for key, value in result["observation"].read_many(report_keys).items()
+                for key, value in final.read_many(report_keys).items()
             }
         print(f"[collect-data] task={args.task} {result.get('status', 'completed')} {result['steps']} calls", flush=True)
     except RuntimeCancelled as exc:

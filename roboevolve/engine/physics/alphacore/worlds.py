@@ -64,7 +64,13 @@ class AlphacoreWorldPool(PhysicsBackend):
             raise
 
     def _step(self):
-        results = [w.step() for w in self.worlds]
+        return self._advance(self.decimation)
+
+    def _step_single(self):
+        return self._advance(1)
+
+    def _advance(self, steps):
+        results = [w.step(steps=steps) for w in self.worlds]
         first = results[0]
         if any((r.physics_steps, r.simulated_dt) != (first.physics_steps, first.simulated_dt) for r in results):
             raise RuntimeError("Worlds advanced by different amounts")
