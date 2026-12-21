@@ -1,12 +1,10 @@
 """Lift the designated open tube and perform one measured native aspiration."""
 
 import math
-import os
 from dataclasses import dataclass
 from datetime import date, timedelta
 from functools import cached_property, partial
 from itertools import combinations
-from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
@@ -33,7 +31,6 @@ from task.registry import task
 from .base_lab_task import LAB_OBSERVATION_KEYS, BaseLabTask
 from .common import (
     BENCH_HEIGHT,
-    DEFAULT_UPSTREAM,
     PIPETTE_WRIST_CAMERA,
     UPRIGHT_COSINE,
     WELLS_MM,
@@ -230,13 +227,13 @@ def _tip_pose(wrist):
 
 
 class _LiquidEvidence:
-    def __init__(self, upstream, assets_root, layout):
+    def __init__(self, assets_root, layout):
         self.keys = (
             "robot/pipette_arm/link/wrist_3_link/pose",
             "robot/pipette_arm/qpos",
             *("sensor/liquid/" + field for field in PipetteSensorCfg.output_fields),
         )
-        self.meshplane = load_meshplane(upstream)
+        self.meshplane = load_meshplane()
         self.geometry, self.cavity_planes = {}, {}
         for ml in set(layout.capacities.values()):
             asset = assets_root / f"scene/laboratory/liquid_interior_{ml}ml.npz"
@@ -490,14 +487,11 @@ class A_SingleAspiration(BaseLabTask):
         "sensor/pipette_wrist_camera",
     )
 
-    def __init__(self, *, upstream=None, mode=None, solver_options=None, **options):
+    def __init__(self, *, mode=None, solver_options=None, **options):
         options.setdefault("observation_keys", LAB_OBSERVATION_KEYS)
         super().__init__(**options)
         if mode not in (None, "default"):
             raise ValueError(f"Unsupported aspiration mode: {mode}")
-        self.upstream = Path(
-            upstream or os.environ.get("ROBOEVOLVE_LAB_UPSTREAM", DEFAULT_UPSTREAM)
-        ).resolve()
         self.solver_options = {"jacobian": "sparse", "noslip_iterations": 0, **(solver_options or {})}
 
     def configure_world(self, cfg):
@@ -558,7 +552,7 @@ class A_SingleAspiration(BaseLabTask):
 
     def _declare_station(self, plan, layout):
         liquids = tuple(
-            _LiquidEvidence(self.upstream, self.asset_resources.assets_root, plan)
+            _LiquidEvidence(self.asset_resources.assets_root, plan)
             for _ in range(self.asset_num_envs)
         )
         samples = _declare_samples(self, layout, plan, liquids[0])

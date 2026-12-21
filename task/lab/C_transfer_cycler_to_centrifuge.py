@@ -1,6 +1,5 @@
 """Transfer one cycled sample to a receiver and balance the preloaded rotor."""
 
-import os
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from math import ceil, cos, pi, sin, tau
@@ -33,7 +32,6 @@ from task.registry import task
 from .base_lab_task import LAB_OBSERVATION_KEYS, BaseLabTask
 from .common import (
     ARM_JOINTS,
-    DEFAULT_UPSTREAM,
     LAB_PHYSICS_DT,
     PIPETTE_REST,
     PIPETTE_WRIST_CAMERA,
@@ -874,7 +872,7 @@ class C_TransferCyclerToCentrifuge(BaseLabTask):
 
         self.receiver_seats = np.array([plate_seat(rack_pose, col, row) for col, row in self.receiver_wells])
         self.sample_plate("rack", rack_pose)
-        native = load_meshplane(os.environ.get("ROBOEVOLVE_LAB_UPSTREAM", DEFAULT_UPSTREAM))
+        native = load_meshplane()
         with np.load(self.asset_resources.assets_root / "scene/laboratory/liquid_interior_1p5ml.npz") as data:
             cavity = native.Mesh(data["vertices"], data["faces"], data["boundary"])
         plane = native.MeshPlane(cavity)

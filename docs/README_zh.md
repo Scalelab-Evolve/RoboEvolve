@@ -1,6 +1,6 @@
 # RoboEvolve
 
-[English](../README.md) · 简体中文
+[English](../README.md) · 简体中文 · [使用文档](https://scalelab-evolve.github.io/docs/zh/docs/roboevolve/)
 
 在超市、厨房和实验室中运行机器人仿真。随机种子决定场景的初始条件，各任务的 **Check** 根据仿真观测为完成进度打分。
 
@@ -77,7 +77,7 @@ python -m pip install --no-deps --require-hashes --target .cache/mujoco-autobio/
 export PYTHONPATH="$PWD/.cache/mujoco-autobio/packages${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
-涉及液体的任务还需要单独准备兼容的 `meshplane.so`。将它放到 `.cache/lab/upstream/autobio/meshplane.so`，或把 `ROBOEVOLVE_LAB_UPSTREAM` 指向该文件所在的目录。建议先用实验室 A1 检查机器人和场景能否正常加载。
+实验室液体任务使用 RoboEvolve 随包提供的 AutoBio 液面求解器 `roboevolve/scene/actor/actors/fluid/meshplane.so`（Linux x86-64）。安装主仓后即可加载，无需单独下载或设置路径。使用实验室 A3（`lab.A_single_aspiration`）检查液体仿真。
 
 **混合布局。** 如果 Isaac Lab 提示缺少显式世界支持，先检查源码版本是否与[克隆器补丁](../script/patches/isaaclab-explicit-worlds.patch)兼容。仅当版本匹配且缺少 `SUPPORTS_EXPLICIT_WORLD_STRATEGY` 时，将 `ISAACLAB_ROOT` 设为 Isaac Lab 源码目录并应用一次补丁。
 
@@ -87,6 +87,8 @@ git -C "$ISAACLAB_ROOT" apply "$PWD/script/patches/isaaclab-explicit-worlds.patc
 ```
 
 ## 4. 评测策略
+
+**使用 Codex 时必须通过评测宿主发起请求。** 绕过宿主的调用无法计入 Codex token 消耗。
 
 下面的命令会预览目标任务及其前置任务，无需启动仿真或调用模型。
 

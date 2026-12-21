@@ -6,7 +6,7 @@ from pathlib import Path
 
 import torch
 
-from .base_actor import BaseActor, BaseActorCfg
+from ..base_actor import BaseActor, BaseActorCfg
 from roboevolve.engine.physics.particles.fluid_assets import FluidContainer
 from roboevolve.engine.physics.particles.system import ParticleSystem, transform_points
 from roboevolve.utils.pose import Pose

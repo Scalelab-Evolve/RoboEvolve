@@ -1,6 +1,5 @@
 """Transfer one pipette dose between labeled tubes and return both sealed tubes."""
 
-import os
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from pathlib import Path
@@ -27,7 +26,6 @@ from task.registry import task
 from .base_lab_task import LAB_OBSERVATION_KEYS, BaseLabTask
 from .common import (
     ARM_JOINTS,
-    DEFAULT_UPSTREAM,
     LAB_WORKBENCH_RACKS,
     PIPETTE_REST,
     PIPETTE_WRIST_CAMERA,
@@ -197,8 +195,8 @@ def _configure_body(prim, stage, *, geometry, **kwargs):
 
 
 class _LiquidSurfaces:
-    def __init__(self, upstream, assets_root, volumes):
-        self.native = load_meshplane(upstream)
+    def __init__(self, assets_root, volumes):
+        self.native = load_meshplane()
         self.meshes, self.volumes, self.offsets = [], [], []
         self.rims, self.radii, self.floors = [], [], []
         for tube, volume in zip(TUBE_MODELS, volumes, strict=True):
@@ -346,7 +344,7 @@ class B_SampleTubes(BaseLabTask):
     contact_substeps = 3
 
     def __init__(
-        self, *, upstream=None, source_tube=None, destination_tube=None, cap_grip_friction=2.0, **options
+        self, *, source_tube=None, destination_tube=None, cap_grip_friction=2.0, **options
     ):
         options.setdefault("observation_keys", LAB_OBSERVATION_KEYS)
         super().__init__(**options)
@@ -359,7 +357,6 @@ class B_SampleTubes(BaseLabTask):
             raise ValueError("B2 cap grip friction must be positive and finite")
         self.source_tube, self.destination_tube = source_tube, destination_tube
         self.cap_grip_friction = cap_grip_friction
-        self.upstream = Path(upstream or os.environ.get("ROBOEVOLVE_LAB_UPSTREAM", DEFAULT_UPSTREAM))
         # Equal normal/tangential impedance avoids ill-conditioned friction
         # constraints when several threaded parts strike the floor together.
         self.solver_options = {
@@ -442,7 +439,7 @@ class B_SampleTubes(BaseLabTask):
             role: ur5e_pad_paths(self.asset_resources.assets_root, role)
             for role in ("holding_arm", "cap_arm")
         }
-        self.liquid = _LiquidSurfaces(self.upstream, self.asset_resources.assets_root, volumes)
+        self.liquid = _LiquidSurfaces(self.asset_resources.assets_root, volumes)
         self._declare_samples()
         sensor = PipetteSensorCfg(IDENTITIES, tuple(map(tuple, self.liquid.offsets)), plunger=True)
         self.create_sensor(sensor.sensor("liquid"))

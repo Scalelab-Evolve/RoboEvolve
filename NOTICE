@@ -1,0 +1,8 @@
+RoboEvolve includes the unmodified AutoBio native extension
+roboevolve/scene/actor/actors/fluid/meshplane.so (Linux x86-64).
+
+Source: https://github.com/autobio-bench/AutoBio/blob/08504213356cbfe9a82bcd33a43cd282945a45df/autobio/meshplane.so
+SHA-256: a68bfbcf227b0dd5116bfcca638c5994bb5b93a4b7019a04b9c4738ffb50b52c
+
+The AutoBio authors retain their rights in this component.
+The RoboEvolve Apache License does not apply to this third-party binary.

@@ -801,7 +801,6 @@ def with_label(visual, configure):
     return configure_label
 
 
-DEFAULT_UPSTREAM = str(Path(__file__).resolve().parents[2] / ".cache/lab/upstream/autobio")
 ARM_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow", "wrist_1", "wrist_2", "wrist_3")
 PIPETTE_REST = (0.0, 0.0, 0.0, 0.0, 1.3, 1.00592188, 1.3, 1.07486328, 1.3, 1.00580566, 1.3, 1.0)
 TIP_ROTATION = ((0.0, 0.0, 1.0), (0.0, -1.0, 0.0), (1.0, 0.0, 0.0))

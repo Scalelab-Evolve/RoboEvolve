@@ -1,16 +1,14 @@
 """Per-vessel constant-volume surfaces, integrated on the scene physics clock."""
-import importlib.util
 import logging
-from pathlib import Path
 
 import numpy as np
 
 
-def load_meshplane(upstream):
-    spec = importlib.util.spec_from_file_location("meshplane", Path(upstream) / "meshplane.so")
-    native = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(native)
-    return native
+def load_meshplane():
+    """Load the bundled solver only for tasks that simulate liquid surfaces."""
+    from roboevolve.scene.actor.actors.fluid import meshplane
+
+    return meshplane
 
 
 def mean_specific_force(previous_velocity, velocity, elapsed):

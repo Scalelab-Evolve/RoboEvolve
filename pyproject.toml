@@ -36,6 +36,7 @@ include = [
 namespaces = false
 
 [tool.setuptools.package-data]
+"roboevolve.scene.actor.actors.fluid" = ["meshplane.so"]
 "script" = ["patches/*.patch"]
 "task.lab" = ["resources/*.png"]
 "roboevolve.engine.physics.mujoco_autobio" = ["dependencies/*.txt"]

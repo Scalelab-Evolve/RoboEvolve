@@ -1,6 +1,6 @@
 # RoboEvolve
 
-English · [简体中文](docs/README_zh.md)
+English · [简体中文](docs/README_zh.md) · [Documentation](https://scalelab-evolve.github.io/docs/en/docs/roboevolve/)
 
 Run a simulated robot in a supermarket, kitchen or laboratory. A seed selects the initial conditions. Each task's **Check** scores progress from simulator observations.
 
@@ -77,7 +77,7 @@ python -m pip install --no-deps --require-hashes --target .cache/mujoco-autobio/
 export PYTHONPATH="$PWD/.cache/mujoco-autobio/packages${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
-Liquid tasks also need a compatible, separately supplied `meshplane.so`. Place it at `.cache/lab/upstream/autobio/meshplane.so` or set `ROBOEVOLVE_LAB_UPSTREAM` to its containing directory. Start with laboratory A1 to check the robot and scene.
+RoboEvolve bundles the AutoBio liquid solver at `roboevolve/scene/actor/actors/fluid/meshplane.so` for Linux x86-64. Installation includes the extension. No separate download or path configuration is required. Use lab A3 (`lab.A_single_aspiration`) to check liquid simulation.
 
 **Mixed layouts.** If Isaac Lab reports that explicit worlds are unavailable, check your source revision against the [cloner patch](script/patches/isaaclab-explicit-worlds.patch). For a compatible checkout lacking `SUPPORTS_EXPLICIT_WORLD_STRATEGY`, set `ISAACLAB_ROOT` to that checkout and apply the patch once.
 
@@ -87,6 +87,8 @@ git -C "$ISAACLAB_ROOT" apply "$PWD/script/patches/isaaclab-explicit-worlds.patc
 ```
 
 ## 4. Evaluate a policy
+
+**All Codex calls must go through the evaluation host.** The benchmark cannot meter tokens for calls that bypass the host.
 
 Preview a task and its prerequisites without starting the simulator or calling a model.
 
