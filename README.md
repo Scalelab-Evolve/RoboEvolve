@@ -96,4 +96,6 @@ roborsibench plan --config plugin/RoboRSIBench/config/supermarket.yml --target C
 
 Follow the [evaluation tutorial](https://github.com/Scalelab-Evolve/RoboRSIBench#readme) to check scene loading, run a policy and interpret results.
 
+To connect your own model, follow the [policy integration guide](https://github.com/Scalelab-Evolve/RoboRSIBench/blob/main/docs/policy.md) and test a single supermarket task.
+
 [Apache 2.0 license](LICENSE) · [Asset credits and terms](https://www.modelscope.cn/datasets/byml2024/RoboRSIBenchAssets)

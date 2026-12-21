@@ -96,4 +96,6 @@ roborsibench plan --config plugin/RoboRSIBench/config/supermarket.yml --target C
 
 接下来可按[评测教程](https://github.com/Scalelab-Evolve/RoboRSIBench/blob/main/docs/README_zh.md)预检场景、运行策略并解读结果。
 
+要接入自己的模型，请从 [Policy 接入与提交指南](https://github.com/Scalelab-Evolve/RoboRSIBench/blob/main/docs/policy_zh.md) 开始，用超市 A1 测试单个任务。
+
 [Apache 2.0 许可](../LICENSE) · [资产署名和使用条款](https://www.modelscope.cn/datasets/byml2024/RoboRSIBenchAssets)
