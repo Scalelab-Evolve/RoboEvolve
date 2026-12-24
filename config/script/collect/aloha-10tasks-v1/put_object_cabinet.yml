@@ -1,0 +1,11 @@
+defaults:
+  - rigid.yml
+  - _self_
+
+task: put_object_cabinet
+seed: 1402545313
+physics_options:
+  solver_cfg:
+    cone: elliptic
+    impratio: 10.0
+    njmax: 4096

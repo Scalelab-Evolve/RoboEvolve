@@ -1,0 +1,9 @@
+defaults:
+  - rigid.yml
+  - _self_
+
+task: open_microwave
+seed: 3291628898
+
+task_options:
+  randomize: true

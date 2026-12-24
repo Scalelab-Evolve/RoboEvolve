@@ -1,0 +1,10 @@
+defaults:
+  - rigid.yml
+  - _self_
+
+task: open_laptop
+seed: 1512915567
+
+task_options:
+  randomize: true
+  verify_grasp_approach: true

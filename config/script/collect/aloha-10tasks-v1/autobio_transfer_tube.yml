@@ -1,0 +1,20 @@
+defaults:
+  - planner.yml
+  - _self_
+
+task: autobio_transfer_tube
+seed: 1445333149
+physics: mujoco-autobio
+physics_options:
+  solver_cfg:
+    jacobian: sparse
+    noslip_iterations: 0
+    implicit_free_bodies: true
+capture:
+  decimation: null  # Use the native AutoBio solver clock.
+  physics_dt: null
+placement:
+  front_extent: null
+
+data:
+  every_n_steps: 2  # 10 Hz at 20 Hz control.

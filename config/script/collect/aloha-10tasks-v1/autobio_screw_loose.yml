@@ -1,0 +1,45 @@
+task: autobio_screw_loose
+seed: 19672130
+physics: mujoco-autobio
+physics_options:
+  solver_cfg:
+    jacobian: sparse
+    noslip_iterations: 0
+    implicit_free_bodies: true
+capture:
+  decimation: null  # Use the native AutoBio solver clock.
+  physics_dt: null
+placement:
+  front_extent: null
+
+planner_backend_options:
+  options:
+    num_knots: 32
+planner_timeout: 360
+
+task_options:
+  lab_supply: autobio_tube_rack/0
+  randomize: true
+
+sensor:
+  camera:
+    third_view:
+      eye: [0.33, 0.24, 1.27]
+      target: [0.045, -0.235, 0.965]
+
+data:
+  datasets:
+    frames:
+      keys:
+        - robot/robot/qpos
+        - robot/robot/target_qpos
+        - robot/robot/link/fl_link6/pose
+        - robot/robot/link/fr_link6/pose
+        - actor/*/pose
+        - actor/*/qpos
+        - sensor/*/rgb
+        - sensor/*/intrinsic_matrices
+        - sensor/*/pos_w
+        - sensor/*/quat_w_world
+        - sensor/screw/contacts
+  every_n_steps: 2  # 10 Hz at 20 Hz control.

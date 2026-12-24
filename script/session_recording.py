@@ -150,23 +150,17 @@ class SessionRecording:
         self.metadata['plugin_registrations'] = snapshot['plugin_registrations']
         self.write_metadata()
 
-    def prepare(self, *, available_keys, dataset_specs, control_dt):
-        from roboevolve.observation.utils.storage import is_storable_key, validate_storage_keys
+    def prepare(self, *, available_keys, dataset_specs, control_dt, save_depth=True):
+        from plugin.dataset.common.collection import capture_keys
+        from roboevolve.observation.utils.storage import validate_storage_keys
         for name, cfg in self.worlds.items():
             policy = cfg['persistence']
             if type(policy['every_n_steps']) is not int or policy['every_n_steps'] < 1:
                 raise ValueError('WorldCfg.persistence.every_n_steps must be positive')
-            selected = []
-            for pattern in policy['keys']:
-                if not any(c in pattern for c in '*?['):
-                    validate_storage_keys((pattern,))
-                    selected.append(pattern)
-                    continue
-                selected.extend(k for k in available_keys[name]
-                                if fnmatchcase(k, pattern) and is_storable_key(k))
+            selected = capture_keys(policy['keys'], available_keys[name], save_depth=save_depth)
             if not selected:
                 raise ValueError(f'World {name} has no selected persistent fields')
-            policy['resolved_keys'] = list(dict.fromkeys(selected))
+            policy['resolved_keys'] = selected
             self.metadata['worlds'][name]['control_dt'] = control_dt[name]
         from plugin.dataset.common.loading import dataset_class
         for name, spec in dataset_specs.items():
@@ -217,10 +211,20 @@ class SessionRecording:
         self.metadata['episodes'] = list(self._episodes.values())
         self.write_metadata()
 
+    def _apply_training_errors(self, outcomes):
+        errors = {key: reason for writer in self._writers.values()
+                  for key, reason in getattr(writer, "training_errors", {}).items()}
+        for row in outcomes:
+            key = (row["world_id"], row["env_id"], row["episode_id"])
+            if key in errors:
+                row.update(success=False, complete=False, outcome="invalid", training_error=errors[key])
+        return bool(errors)
+
     def record_outcomes(self, outcomes):
         self._drain()
         for writer in self._writers.values():
             self._executor.submit(writer.finish_episodes, outcomes).result()
+        self._apply_training_errors(outcomes)
         for outcome in outcomes:
             key = (outcome['world_id'], outcome['env_id'], outcome['episode_id'])
             item = self._episodes.setdefault(key, {'frames': 0})
@@ -338,6 +342,8 @@ class SessionRecording:
                     errors.append(exc)
             self._executor.shutdown(wait=True)
             self._finished = True
+        if self._apply_training_errors(report.get("episodes", [])):
+            report["success"] = False
         for outcome in report.get('episodes', []):
             key = (outcome['world_id'], outcome['env_id'], outcome['episode_id'])
             self._episodes.setdefault(key, {}).update(outcome)

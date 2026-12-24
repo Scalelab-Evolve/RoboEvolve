@@ -1,0 +1,56 @@
+defaults:
+  - planner.yml
+  - _self_
+
+task: pour_drink
+seed: 2026120205
+physics: lambdasim
+
+planner_backend_options:
+  options:
+    warmup: false
+planner_timeout: 360
+
+task_options:
+  fluid_solver: lambdasim_df_sph
+  randomize: true
+  robot_pose: [0, -0.65, 0, 0, 0, 0.7071067811865476, 0.7071067811865476]
+
+background:
+  settings:
+    3dgs:
+      render_batch_size: 1
+render:
+  carb_settings:
+    /rtx/rtpt/maxSpecularAndTransmissionBounces: 6
+
+sensor:
+  camera:
+    mix_3dgs:
+      transparent_foreground: true
+    third_view:
+      eye: [0.49, 0.57, 1.32]
+      target: [0.015, -0.03, 0.86]
+
+data:
+  datasets:
+    frames:
+      keys:
+        - robot/robot/qpos
+        - robot/robot/target_qpos
+        - robot/robot/link/fl_link6/pose
+        - robot/robot/link/fr_link6/pose
+        - actor/*/pose
+        - actor/*/qpos
+        - sensor/*/rgb
+        - sensor/*/intrinsic_matrices
+        - sensor/*/pos_w
+        - sensor/*/quat_w_world
+      options:
+        buffer_frames: 4
+        video_order:
+          - sensor/head_camera/rgb
+          - sensor/left_camera/rgb
+          - sensor/right_camera/rgb
+          - sensor/third_view_camera/rgb
+        video_workers: 2

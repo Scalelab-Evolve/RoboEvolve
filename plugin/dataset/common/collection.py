@@ -11,6 +11,31 @@ from plugin.dataset.common.loading import dataset_class
 from roboevolve.observation.utils.storage import is_storable_key, validate_storage_keys, storage_metadata
 
 
+_DEPTH_FIELDS = {
+    "depth", "raw_depth", "background_depth", "distance_to_image_plane", "distance_to_camera",
+}
+
+
+def capture_keys(patterns, available_keys, *, save_depth=False, robot=True):
+    """Select fields before reading observations for collection and evaluation."""
+    if type(save_depth) is not bool:
+        raise TypeError("data.save_depth must be a boolean")
+    selected = {}
+    for pattern in patterns:
+        if any(char in pattern for char in "*?["):
+            matches = (key for key in available_keys if fnmatchcase(key, pattern))
+        else:
+            validate_storage_keys((pattern,))
+            matches = (pattern,)  # Explicit fields like effort can be lazy.
+        for key in matches:
+            if not is_storable_key(key) or (not robot and key.startswith("robot/")):
+                continue
+            if not save_depth and key.startswith("sensor/") and key.rsplit("/", 1)[-1] in _DEPTH_FIELDS:
+                continue
+            selected[key] = None
+    return list(selected)
+
+
 class DatasetCollection:
     def __init__(self, config, *, available_keys):
         self.config = deepcopy(config)
@@ -47,14 +72,8 @@ class DatasetCollection:
             patterns = spec["keys"]
             if not isinstance(patterns, list) or not all(isinstance(key, str) and key for key in patterns):
                 raise ValueError("Dataset keys must be a list of nonempty field names/patterns")
-            selected = []
-            for pattern in patterns:
-                matches = [key for key in available_keys if fnmatchcase(key, pattern)]
-                if not any(char in pattern for char in "*?["):
-                    validate_storage_keys((pattern,))
-                    matches = [pattern]  # Explicit fields may not be enumerable (e.g. effort).
-                selected.extend(key for key in matches if is_storable_key(key) and (data["robot"] or not key.startswith("robot/")))
-            spec["resolved_keys"] = list(dict.fromkeys(selected))
+            spec["resolved_keys"] = capture_keys(patterns, available_keys, robot=data["robot"],
+                                                 save_depth=data.get("save_depth", True))
             if not spec["resolved_keys"]:
                 raise ValueError(f"Dataset {name!r} selects no observation fields")
         self.keys = tuple(dict.fromkeys(key for spec in data["datasets"].values() for key in spec["resolved_keys"]))

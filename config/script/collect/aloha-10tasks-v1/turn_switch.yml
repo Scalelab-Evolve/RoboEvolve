@@ -1,0 +1,10 @@
+defaults:
+  - rigid.yml
+  - _self_
+
+task: turn_switch
+seed: 275465086
+
+task_options:
+  randomize: true
+  robot_pose: [0, -0.75, 0, 0, 0, 0.7071067811865476, 0.7071067811865476]
