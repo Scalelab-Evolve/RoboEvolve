@@ -207,6 +207,7 @@ class Runtime:
         self.phase = "created"
         self.scene: BaseScene | None = None
         self._launch_context: AbstractContextManager[Any] | None = None
+        self._scene_module = None
         self._launch_value: Any | None = None
         self._launched_physics_cfg: Any | None = None
         if self.simulation_app is not None:
@@ -368,7 +369,7 @@ class Runtime:
             self._launch_context = context
             self._launch_value = context.__enter__()
             physics = (app_config or {}).get("physics")
-            if physics:
+            if physics and self._scene_module is None:
                 if self._launch_value is None:
                     raise RuntimeError("Launcher did not resolve the requested physics backend")
                 self._launched_physics_cfg = self._launch_value
@@ -942,6 +943,7 @@ class Runtime:
             self.scene = None
             self._launch_context = None
             self._launch_value = None
+            self._scene_module = None
             self._launched_physics_cfg = None
             self.simulation_app = None
             self.phase = "recovery_required" if errors else "closed"
@@ -964,13 +966,14 @@ class Runtime:
             )
 
     def _load_native_types(self) -> None:
-        """Bind Isaac-coupled classes after the caller has started Kit."""
+        """Bind scene classes after the caller has started Kit."""
         global BaseScene, EnvBuilder, WorldCfg, WorldState
-        if _native("BaseScene") is not None:
-            return
-        from roboevolve.runtime import load_native_types
+        from roboevolve.runtime import load_native_types, _active_scene_module
 
-        native = load_native_types(app=self.simulation_app)
+        expected = self._scene_module or "roboevolve.scene.scene"
+        if _native("BaseScene") is not None and getattr(_active_scene_module, "__name__", expected) == expected:
+            return
+        native = load_native_types(app=self.simulation_app, scene_module=self._scene_module)
         BaseScene = native.BaseScene
         EnvBuilder = native.EnvBuilder
         WorldCfg = native.WorldCfg
@@ -983,6 +986,13 @@ class Runtime:
         if self.app_factory is not None:
             context = self.app_factory(args, self.device_id)
             return context
+        # CUDA backends require different MuJoCo versions. Select one before Kit starts.
+        packages = {"newton_mjwarp": "newton-mjwarp-mesh/current", "lambdasim": "lambdasim/site"}
+        if args.get("physics") in packages:
+            from pathlib import Path
+            package_dir = (Path(__file__).resolve().parents[3] / ".cache" / packages[args["physics"]]).resolve()
+            if package_dir.is_dir() and str(package_dir) not in sys.path:
+                sys.path.insert(0, str(package_dir))
         try:
             from isaaclab.app import launch_simulation
         except ImportError as exc:
@@ -990,6 +1000,10 @@ class Runtime:
         if args.get("physics"):
             from roboevolve.engine.physics import physics_backends
             backend = physics_backends.resolve(args["physics"])
+            self._scene_module = backend.scene_module
+            if self._scene_module:
+                # Kit owns the cameras. This backend supplies the physics world.
+                return launch_simulation(None, {**args, "physics": getattr(backend, "launcher_backend", "physx")})
             cfg = backend.launch_config(cfg)
             args["physics"] = getattr(backend, "launcher_backend", backend.backend_id)
         return launch_simulation(cfg, args)

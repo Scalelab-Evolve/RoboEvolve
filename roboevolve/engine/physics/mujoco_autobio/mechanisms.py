@@ -237,6 +237,21 @@ class MuJoCoExtensions:
             m.plugin_attr.assign(attributes)
             m.geom_aabb.assign(bounds)
             m.geom_rbound.assign(radii)
+        self.thread_guide = None
+        self.terminal_guard = None
+        for owner in self.specs.values():
+            rule = owner.get('terminal_separation')
+            if rule is not None:
+                from .terminal import ThreadSeparationGuard
+                other = self.specs[rule['other']]
+                if self.terminal_guard is not None or not math.isfinite(rule['distance']) or rule['distance'] <= 0:
+                    raise ValueError('Expected a single positive finite terminal separation distance')
+                bolt, nut = other['threads'][0], owner['threads'][0]
+                tube, cap = self._geom_name(other, bolt), self._geom_name(owner, nut)
+                self.terminal_guard = ThreadSeparationGuard(solver, cap, tube, rule['distance'])
+                if 'sleeve_travel' in rule:
+                    from .thread import ThreadGuide
+                    self.thread_guide = ThreadGuide(solver, tube, cap, bolt, nut, rule['sleeve_travel'])
         self.pair_ids = {
             key: np.array([[mujoco.mj_name2id(compiled, mujoco.mjtObj.mjOBJ_GEOM, name) for name in names]
                            for names in pairs], dtype=np.int64).reshape(-1, 2)

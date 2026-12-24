@@ -271,6 +271,9 @@ class SessionScheduler:
 
     async def command(self, command, call):
         self.interpreter._validate_command(command, self.session, call)
+        # Record the original plan before the scheduler slices it or pads it to match peers.
+        if isinstance(command, ActionCommand) and self.interpreter.on_action is not None:
+            self.interpreter.on_action(command)
         if _owner.get() == 'console' and isinstance(command, Reset):
             await self._cancel_envs(command.selected_env_ids)
         record = self._record()
@@ -378,6 +381,8 @@ class SessionScheduler:
         finally:
             if execution is not None:
                 execution.close()
+            if interpreter.on_tool_end is not None:
+                interpreter.on_tool_end(call.env_ids)
             if console_call:
                 record.state = 'idle'
             self.changed.set()

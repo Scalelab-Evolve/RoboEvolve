@@ -50,6 +50,11 @@ class CameraMix3DGSCfg:
     background_name: str | None = None
     render_options: dict | None = None
 
+    transparent_foreground: bool = False
+
+    def uses_rtx_matte(self, world):
+        return self.transparent_foreground and getattr(world, "renderer_backend_id", None) == "isaac_rtx"
+
     def __post_init__(self):
         if self.ply_path is not None:
             object.__setattr__(self, "ply_path", str(Path(self.ply_path).expanduser().absolute()))
@@ -125,7 +130,7 @@ class CameraMix3DGSCfg:
         scale = options["composite_supersampling"]
         if scale != 1:
             native.width *= scale; native.height *= scale
-        if options["composite_shadows"]["enabled"] and "rgba" not in native.data_types:
+        if (options["composite_shadows"]["enabled"] or self.uses_rtx_matte(world)) and "rgba" not in native.data_types:
             native.data_types = [*native.data_types,"rgba"]
         return native
 
@@ -149,6 +154,7 @@ class CameraMix3DGS:
         self.native, self.mix_cfg, self.world = native, cfg, world
         self._env_origins = env_origins
         self._renderer, self._owns_renderer = renderer, renderer is None
+        self._uses_rtx_matte = cfg.uses_rtx_matte(world)
         self._closed = False
         self._signature = None
         self._background = None
@@ -397,7 +403,7 @@ class CameraMix3DGS:
                     mask_cfg = replace(self.mix_cfg, floor_height=None) if shadow_enabled else self.mix_cfg
                     masks[shadow_enabled] = foreground_mask(depth, rays, positions, rotations, origins,
                                                             mask_cfg, data.output)
-                rgba = self._shadow_rgba(data) if shadow_enabled else None
+                rgba = self._capture_rgba(data) if shadow_enabled or self._uses_rtx_matte else None
                 render_ids = ids[background_changed[ids]]
                 if len(render_ids):
                     # Build placements for the group once; changed rows alone reach gsplat.
@@ -427,7 +433,7 @@ class CameraMix3DGS:
                         self._background[key][render_ids] = value * cfg.scene_scale if key == "depth" else value
                 result = compose(rgb[ids], depth[ids], masks[shadow_enabled][ids],
                                  {key: value[ids] for key, value in self._background.items()}, cfg,
-                                 options=options, rays=rays[ids], positions=positions[ids],
+                                 options=options, use_matte=self._uses_rtx_matte, rays=rays[ids], positions=positions[ids],
                                  rotations=rotations[ids], origins=origins[ids], rgba=rgba[ids] if rgba is not None else None)
                 for key, value in result.items():
                     mixed[key][ids] = value
@@ -436,9 +442,9 @@ class CameraMix3DGS:
         self._background_keys = background_keys
         return result
 
-    def _shadow_rgba(self, data):
+    def _capture_rgba(self, data):
         if "rgba" not in data.output:
-            raise ValueError("Shadow catcher requires rgba in the native Camera config")
+            raise ValueError("Composition requires rgba in the native Camera config")
         rgb_capture = ((data.info or {}).get("rgb") or {}).get("capture")
         rgba_capture = ((data.info or {}).get("rgba") or {}).get("capture")
         if rgb_capture is not None and (rgba_capture is None or any(

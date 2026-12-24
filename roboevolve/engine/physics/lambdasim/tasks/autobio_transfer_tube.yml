@@ -1,0 +1,60 @@
+# Opt-in: keep the released collection/eval physics unless explicitly selected.
+# sim.use_task_defaults=true selects the full calibration. The two historical
+# contact-only experiments are kept for reproducibility, not used by default.
+enabled_by_default: false
+legacy_profiles:
+  transfer_tube_profile: {autobio: default, contacts: contacts}
+  transfer_tube_material: {"true": material}
+when:
+  robot: {name: robot, embodiment: aloha-agilex}
+  robot_count: 1
+
+sim:
+  solver_cfg:
+    solver: newton
+    integrator: implicitfast
+    cone: elliptic
+    jacobian: sparse
+    impratio: 10.0
+    iterations: 100
+    ls_iterations: 50
+    tolerance: 1.0e-6
+    ls_tolerance: 0.01
+    ccd_tolerance: 1.0e-6
+    ccd_iterations: 35
+    noslip_iterations: 0
+    disableflags: [mjDSBL_NATIVECCD]
+    multiccd: true
+
+  robot_overrides:
+    aloha-agilex:
+      joint_damping: 200.0
+      gripper_damping: 200.0
+      joint_armature: 0.0
+      gripper_armature: 0.0
+      joint_passive_damping: 0.0
+      gripper_passive_damping: 0.0
+
+  contact_rules:
+    tube_and_racks: &tube_and_racks
+      actors: [tube, source_rack, target_rack]
+      condim: 3
+      friction: [1.0, 0.005, 0.0001]
+      solref: [0.002, 5.0]
+      gap: 0.0
+    fingers: &fingers
+      robot: robot
+      links: [fl_link7, fl_link8, fr_link7, fr_link8]
+      condim: 6
+      friction: [2.0, 0.02, 0.01]
+      solref: [0.004, 1.0]
+      gap: 0.001
+      priority: 1
+
+  joint_stop_calibration: aloha_autobio_2ms
+
+profiles:
+  material:
+    contact_rules: {tube_and_racks: *tube_and_racks}
+  contacts:
+    contact_rules: {tube_and_racks: *tube_and_racks, fingers: *fingers}

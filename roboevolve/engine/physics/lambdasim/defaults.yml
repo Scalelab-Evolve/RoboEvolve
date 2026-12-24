@@ -1,0 +1,180 @@
+# Backend-specific defaults for LambdaSim (MuJoCo-Ektro).
+# Loaded only by roboevolve.engine.physics.lambdasim; never affects other physics backends
+# or shared assets/embodiments/*/config.yml files.
+
+# Simulation timing defaults. Restart the worker after editing this file.
+# Explicit run/task timing can override these values.
+simulation:
+  dt: 0.004166666666666667  # seconds per physics step (1/240)
+  decimation: 8           # physics steps per control target; NOT action interpolation
+
+# Existing backend-specific screw calibration, kept separate from general timing.
+simulation_overrides:
+  aloha_screw:
+    dt: 0.0016666666666666668  # 1/600
+    decimation: 10
+
+solver:
+  solver: newton
+  integrator: implicitfast
+  cone: elliptic
+  impratio: 1000.0
+  iterations: 15
+  ls_iterations: 100
+  ccd_iterations: 35
+  multiccd: true
+  nconmax: 512
+  njmax: 2048
+  collision_filter_from_group: true
+  substep_count: 1
+  use_graph: true
+
+contact:
+  condim: 6
+  friction: [2.0, 0.04, 0.0001]
+  # Converted via legacy LambdaSim _convert_solref(ke, kd):
+  #   timeconst = 2.0 / kd = 0.004
+  #   dampratio = (kd / 2.0) * sqrt(1.0 / ke) = 1.118033988749895
+  contact_ke: 50000.0
+  contact_kd: 500.0
+
+# MuJoCo stop response for the 056_switch family under fingertip load.
+joint_stops:
+  Objects/_056_switch/Joints/j00_switch_toggle:
+    solref: [-1000000.0, -2000.0]
+    solimp: [0.9, 0.9999, 0.001, 0.5, 2.0]
+
+xpbd:
+  cloth:
+    contact_material: fabric
+    collision_group: cloth
+    distance_stiffness_scale: 1.0
+    bend_stiffness_scale: 1.0
+  rigid_colliders:
+    aloha_fingers:
+      contact_material: robot
+      collision_group: robot
+      geometry_selectors:
+        - entity: robot
+          roots:
+            - /World/Embodies/aloha_agilex/Links/fl_link7
+            - /World/Embodies/aloha_agilex/Links/fl_link8
+            - /World/Embodies/aloha_agilex/Links/fr_link7
+            - /World/Embodies/aloha_agilex/Links/fr_link8
+  synthetic_colliders:
+    table:
+      contact_material: table
+      collision_group: table
+      source_actor: table
+      bounds:
+        - [-0.45, -0.36]
+        - [0.45, 0.35]
+      thickness: 0.01
+  contact:
+    default_friction: 0.8
+    enabled_group_pairs:
+      - [cloth, cloth]
+      - [cloth, table]
+      - [cloth, robot]
+    disabled_group_pairs: []
+  src_paths: [/]
+  src_tags: []
+  substep_count: 1
+  constraint_iterations: 50
+  collision_passes: 4
+  collision_response_iterations: 1
+  post_collision_passes: 0
+  post_collision_response_iterations: 10
+  collision_relaxation: 1.0
+  enable_self_collision: true
+  enable_bending: true
+  pair_capacity: 150000
+  contact_capacity: 10000
+  use_graph: true
+  attachment_capture_radius: 0.04
+  attachment_stiffness: 10000.0
+  attachment_damping_time: 0.0
+
+embodiments:
+  # Fixed-base tabletop ALOHA (mobile: false).
+  # In MuJoCo implicitfast, actuation damping enters M_hat = M + dt * kd while
+  # contact impedance diagApprox uses M = M_pure + armature. With small distal link
+  # inertias/masses (link4..6 ~0.13-0.24 kg, link7/8 ~0.0265 kg), kd=200 + low
+  # armature inflates M_hat / M by 25x-68x at dt=1/240..1/300, causing severe grasp slip.
+  # Raising arm armature + tuning arm/gripper damping eliminates grasp slip at dt=1/240 and 1/300
+  # while keeping fast joint tracking and locking/collapsing the 22 unused chassis/rear joints.
+  aloha-agilex:
+    joint_damping: 100.0
+    joint_armature: [0.15, 0.15, 0.15, 0.12, 0.12, 0.12]
+    joint_passive_damping: [0.2, 0.2, 0.15, 0.1, 0.08, 0.08]
+    gripper_damping: 40.0
+    gripper_armature: 0.05
+    # Restrict redundant IK branches and ignore overlapping collision spheres
+    # on links 3, 5 and 6 during tabletop grasps.
+    curobo:
+      position_limit_clip: [0.0, 6.0, 5.0, 6.85, 6.85, 5.2]
+      self_collision_ignore:
+        fl_link3: [fl_link4, fl_link5, fl_link6]
+        fr_link3: [fr_link4, fr_link5, fr_link6]
+    collapse_fixed_joints: true
+    locked_joints:
+      - right_wheel
+      - left_wheel
+      - fl_castor_wheel
+      - fr_castor_wheel
+      - rr_castor_wheel
+      - rl_castor_wheel
+      - fl_wheel
+      - fr_wheel
+      - rr_wheel
+      - rl_wheel
+      - lr_joint1
+      - lr_joint2
+      - lr_joint3
+      - lr_joint4
+      - lr_joint5
+      - lr_joint6
+      - rr_joint1
+      - rr_joint2
+      - rr_joint3
+      - rr_joint4
+      - rr_joint5
+      - rr_joint6
+
+  # Mobile navigation ALOHA (mobile: true).
+  # Driven via planar free-root velocity (_LambdaSimChassisController): disable gravity and
+  # wheel/castor collisions, stabilize inertial_link mass/inertia, keep navigation/rear DOFs
+  # unlocked, and use the released mobile gripper drive.
+  aloha-agilex-mobile:
+    disable_gravity: true
+    base_mass: 10000.0
+    base_inertia_diag: 10000.0
+    disabled_collision_links:
+      - right_wheel_link
+      - left_wheel_link
+      - fl_castor_link
+      - fr_castor_link
+      - rr_castor_link
+      - rl_castor_link
+      - fl_wheel_link
+      - fr_wheel_link
+      - rr_wheel_link
+      - rl_wheel_link
+    joint_damping: 100.0
+    joint_armature: [0.15, 0.15, 0.15, 0.12, 0.12, 0.12]
+    joint_passive_damping: [0.2, 0.2, 0.15, 0.1, 0.08, 0.08]
+    # Match the released mobile gripper drive; the former 300/25/8 override
+    # loses bottles during policy grasps with the current embodiment.
+    gripper_stiffness: 1000.0
+    gripper_damping: 50.0
+    gripper_max_force: 30.0
+    gripper_armature: 0.05
+    gripper_links: [fl_link7, fl_link8, fr_link7, fr_link8]
+    gripper_friction: [2.0, 0.04, 0.0001]
+    curobo:
+      position_limit_clip: [0.0, 6.0, 5.0, 6.85, 6.85, 5.2]
+      self_collision_ignore:
+        fl_link3: [fl_link4, fl_link5, fl_link6]
+        fr_link3: [fr_link4, fr_link5, fr_link6]
+    collapse_fixed_joints: true
+    locked_joints: []

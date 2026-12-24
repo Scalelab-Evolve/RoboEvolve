@@ -36,7 +36,7 @@ class MPMFluidActor(FluidActor):
     def initialize(self, prim_paths=None):
         if self.is_initialized:
             return self
-        BaseActor.initialize(self, prim_paths)
+        super().initialize(prim_paths)
         world = self._owner.world
         self.boundaries = tuple(self._owner.get(name) for name in self.vessel_meshes)
         self._native_vessels = all(

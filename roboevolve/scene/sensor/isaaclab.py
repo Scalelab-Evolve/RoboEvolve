@@ -2,7 +2,7 @@
 import weakref
 
 from roboevolve.engine.physics._isaaclab.sensor import IsaacSensor
-from roboevolve.engine.renderer._isaaclab.camera import IsaacCameraSensor
+from roboevolve.engine.renderer._isaaclab.camera import CalibratedCameraSensor, IsaacCameraSensor
 from roboevolve.engine.physics.newton.compat import patch_articulation_view
 
 
@@ -70,7 +70,8 @@ def bind_sensor(native, *, world, sim, renderers):
                 if tuple(paths) != authored:
                     raise ValueError(f"Camera view row order disagrees with its resource paths: {native.cfg.prim_path}")
                 paths = authored
-        return IsaacCameraSensor(native, renderers[key], world.engine.fabric, camera_paths=paths)
+        camera = CalibratedCameraSensor if world.cfg.sensor_manager.relax_camera_rotation else IsaacCameraSensor
+        return camera(native, renderers[key], world.engine.fabric, camera_paths=paths)
     if isinstance(native, SensorBase):
         return IsaacSensor(native, resources=getattr(world, "layout_manager", None))
     # Already-neutral sensors registered by plugins do not need an SDK adapter.

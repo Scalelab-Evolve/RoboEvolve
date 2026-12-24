@@ -7,7 +7,6 @@ from roboevolve.engine.physics.backend import PhysicsStepError
 from roboevolve.utils.indexing import as_tensor
 from roboevolve.utils.pose import Pose
 
-from .base_actor import BaseActor
 from .fluid import FluidActor, FluidCfg
 
 
@@ -28,7 +27,7 @@ class MeshPlaneFluidActor(FluidActor):
     def initialize(self, prim_paths=None):
         if self.is_initialized:
             return self
-        BaseActor.initialize(self, prim_paths)
+        super().initialize(prim_paths)
         self.boundaries = tuple(self._owner.get(name) for name in self.cfg.boundary_containers)
         for actor in self.boundaries:
             actor.require_present(range(self.num_envs))

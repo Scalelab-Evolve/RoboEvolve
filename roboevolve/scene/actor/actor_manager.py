@@ -26,7 +26,8 @@ def _actor_class(kind, cfg=None):
     if str(kind).lower() == "prim":
         return PrimActor
     if str(kind).lower() == "fluid":
-        return FluidActor
+        from roboevolve.scene.actor.actors.fluid.vessel import VesselFluidActor
+        return VesselFluidActor
     if str(kind).lower() == "cloth":
         return ClothActor
     if str(kind).lower() == "articulation":

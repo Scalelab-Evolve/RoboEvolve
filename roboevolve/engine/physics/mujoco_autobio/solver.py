@@ -170,6 +170,19 @@ def _get_mujoco_solver_class():
             self._noslip_euler = options.integrator == mujoco.mjtIntegrator.mjINT_EULER
 
         def _mujoco_warp_step(self):
+            guard = self.extensions.terminal_guard
+            if guard is None:
+                return self._integrate()
+            guard.apply(True)
+            try:
+                result = self._integrate()
+                if self.extensions.thread_guide is not None:
+                    self.extensions.thread_guide.project(self.extensions.reset_revision)
+                return result
+            finally:
+                guard.apply(False)
+
+        def _integrate(self):
             if not self.noslip_iterations:
                 if self._free_body_implicit is not None and self._free_body_implicit.enabled:
                     self._mujoco_warp.forward(self.mjw_model, self.mjw_data)

@@ -17,14 +17,15 @@ def _dispersed(points, voxel_size):
 
 class MPMSurface:
     def __init__(self, stage, paths, system, color, *, material):
-        from newton.geometry import ParticleSurface
+        from newton import geometry
         from pxr import Gf, Sdf, UsdGeom, UsdShade
 
         self.system = system
         self.revisions = [-1] * len(paths)
         cooking_oil = material == "medium_viscosity_amber"
         self.fallback_frames = 0
-        self.extractor = ParticleSurface(
+        # Isaac Sim also ships Newton builds without the sparse surface extractor.
+        self.extractor = geometry.ParticleSurface(
             # Use Newton's reusable workspace, never its unbounded exact allocation.
             max_grid_cells=1 << 20,
             # Limit expansion into the glass while retaining sparse films and droplets.
@@ -34,7 +35,7 @@ class MPMSurface:
             anisotropy_strength=.60 if cooking_oil else .25,
             field_smooth_iterations=1 if cooking_oil else 2, field_smooth_radius=1 if cooking_oil else 2,
             mesh_smooth_iterations=6 if cooking_oil else 3, mesh_smooth_lambda=.5, device=str(system.origins.device),
-        )
+        ) if hasattr(geometry, "ParticleSurface") else None
         self.meshes = []
         for path in paths:
             mesh = UsdGeom.Mesh.Define(stage, path.rsplit('/', 1)[0] + '/surface')
@@ -96,7 +97,7 @@ class MPMSurface:
     def _surface(self, points):
         import warp as wp
 
-        if not _dispersed(points, self.extractor.voxel_size):
+        if self.extractor is not None and not _dispersed(points, self.extractor.voxel_size):
             radii = points.new_full((len(points),), self.system.spacing / 2)
             result = self.extractor.extract(wp.from_torch(points, dtype=wp.vec3), wp.from_torch(radii))
             try:

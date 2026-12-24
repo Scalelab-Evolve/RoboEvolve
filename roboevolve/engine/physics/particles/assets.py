@@ -28,10 +28,18 @@ class ClothAsset:
         points = np.asarray(mesh.GetPointsAttr().Get(), dtype=np.float32)
         indices = np.asarray(mesh.GetFaceVertexIndicesAttr().Get(), dtype=np.int32)
         counts = np.asarray(mesh.GetFaceVertexCountsAttr().Get())
-        if not np.all(counts == 3) or len(points) != deformable['particle_count']:
+        if (not np.all(counts == 3) or len(points) != deformable['particle_count']
+                or len(counts) != deformable['face_count']):
             raise ValueError(f'Cloth topology differs from its sidecar: {path}')
-        if hashlib.sha256(points.astype('<f4').tobytes()).hexdigest() != deformable['rest_points_sha256']:
+        # Legacy cloth pins rest vertices. New garments identify the simulation mesh and may pin face order.
+        rest_hash = deformable.get('rest_points_sha256')
+        if rest_hash is None and deformable.get('simulation_mesh') != deformable['mesh_prim_path']:
+            raise ValueError(f'Cloth simulation mesh differs from sidecar: {path}')
+        if rest_hash and hashlib.sha256(points.astype('<f4').tobytes()).hexdigest() != rest_hash:
             raise ValueError(f'Cloth particle order/rest points differ from sidecar: {path}')
+        face_hash = deformable.get('face_indices_sha256') or deformable.get('particle_order', {}).get('face_indices_sha256')
+        if face_hash and hashlib.sha256(indices.astype('<i4').tobytes()).hexdigest() != face_hash:
+            raise ValueError(f'Cloth face order differs from sidecar: {path}')
         primvars = UsdGeom.PrimvarsAPI(mesh.GetPrim())
         masses = np.asarray(primvars.GetPrimvar('mass').ComputeFlattened(), dtype=np.float32)
         radii = np.asarray(primvars.GetPrimvar('pscale').ComputeFlattened(), dtype=np.float32)
