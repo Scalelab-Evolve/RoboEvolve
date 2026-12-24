@@ -1,0 +1,19 @@
+connection:
+  url: ws://localhost:19000
+  evaluation_id: evolve
+  trial_id: initial
+robot: robot
+binary_gripper: false
+policy_observation:
+  state/left_arm_joint_state: {key: robot/robot/qpos, indices: [0, 1, 2, 3, 4, 5]}
+  state/left_ee_joint_state: {key: robot/robot/qpos, indices: [6, 7]}
+  state/right_arm_joint_state: {key: robot/robot/qpos, indices: [8, 9, 10, 11, 12, 13]}
+  state/right_ee_joint_state: {key: robot/robot/qpos, indices: [14, 15]}
+  vision/cam_head/color: sensor/head_camera/rgb
+  vision/cam_left/color: sensor/left_camera/rgb
+  vision/cam_right/color: sensor/right_camera/rgb
+actions:
+  left_arm_joint_state: {type: qpos, group: left_arm}
+  left_ee_joint_state: {type: qpos, joints: [fl_joint7, fl_joint8]}
+  right_arm_joint_state: {type: qpos, group: right_arm}
+  right_ee_joint_state: {type: qpos, joints: [fr_joint7, fr_joint8]}

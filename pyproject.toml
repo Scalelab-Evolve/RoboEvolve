@@ -27,8 +27,10 @@ transfer-cu13 = ["nvidia-nvcomp-cu13==6.0.0.12"]
 [tool.setuptools.packages.find]
 where = ["."]
 include = [
-    "roboevolve", "roboevolve.*", "script", "script.launch", "task", "task.supermarket", "task.kitchen", "task.lab", "config",
+    "roboevolve", "roboevolve.*", "script", "script.launch", "task", "task.tabletop", "task.autobio", "task.mobile",
+    "task.supermarket", "task.kitchen", "task.lab", "config",
     "plugin", "plugin.common", "plugin.check", "plugin.dataset", "plugin.dataset.common",
+    "plugin.eval", "plugin.eval.common",
     "plugin.instrument", "plugin.interaction", "plugin.perception", "plugin.randomizer", "plugin.skill",
     "plugin.tool", "plugin.tool.check", "plugin.tool.planner", "plugin.tool.planner.common",
     "plugin.tool.planner.curobo_planner", "plugin.tool.planner.pink_planner", "plugin.tool.planner.navigation_planner",
@@ -40,11 +42,16 @@ namespaces = false
 "script" = ["patches/*.patch"]
 "task.lab" = ["resources/*.png"]
 "roboevolve.engine.physics.mujoco_autobio" = ["dependencies/*.txt"]
-"config" = ["**/*.yml"]
+"roboevolve.engine.physics.newton" = ["mesh_runtime/install.py", "mesh_runtime/*.patch"]
+"config" = ["**/*.yml", "task_instruction/*.json"]
+"roboevolve.engine.physics.lambdasim" = ["defaults.yml", "tasks/*.yml", "calibrations/*.yml", "setup-lambdasim.sh"]
 "roboevolve.scene.sensor.sensors.utils" = ["environment.yml"]
 "plugin.tool.planner.pink_planner" = ["requirements.txt"]
 "plugin.tool.planner.curobo_planner" = ["pyproject.toml", "scripts/*.sh"]
 "script.launch" = ["*.sh"]
+
+[tool.setuptools.exclude-package-data]
+"config" = ["script/eval/local/*.yml", "script/eval/local/**/*.yml"]
 
 # Install into .cache/ovdeps for the standalone render workers only.
 [dependency-groups]

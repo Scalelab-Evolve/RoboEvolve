@@ -1,0 +1,41 @@
+defaults:
+  - ../../plugin/eval@tool: aloha
+  - _self_
+
+task: turn_switch
+tasks:
+  - turn_switch
+  - open_laptop
+  - open_microwave
+  - put_object_cabinet
+  - put_bottles_dustbin_mobile
+  - place_pizza_oven_mobile
+  - autobio_screw_loose
+  - autobio_transfer_tube
+  - pour_drink
+  - fold_cloth
+
+settle_steps: 30
+
+# Budgets count control steps, including mobile navigation.
+max_steps:
+  turn_switch: 1020
+  open_laptop: 3540
+  open_microwave: 3540
+  put_object_cabinet: 4200
+  put_bottles_dustbin_mobile: 2400
+  place_pizza_oven_mobile: 6000
+  autobio_screw_loose: 5900
+  autobio_transfer_tube: 900
+  pour_drink: 1800
+  fold_cloth: 2400
+
+run:
+  execution_horizon: 8
+
+# Cloth attachment is applied only during fold_cloth.
+attachment:
+  actor: shirt
+  close_threshold: 0.2
+  open_threshold: 0.2
+  capture_radius: 0.02

@@ -14,9 +14,12 @@ __pycache__/
 /assets
 /data/
 /RoboEvolve_data/
+/config/script/eval/local/
 .roboevolve/
 /MUJOCO_LOG.TXT
-tests/
+tests/*
+!tests/test_*.py
+!tests/rollout_aloha.py
 test/
 
 # Local task controllers

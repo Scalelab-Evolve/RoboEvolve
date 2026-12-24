@@ -1,0 +1,7 @@
+defaults:
+  - aloha-10tasks-v1-base.yml
+  - ../../plugin/eval@tool: act_aloha
+  - _self_
+
+run:
+  execution_horizon: 1
