@@ -28,6 +28,7 @@ transfer-cu13 = ["nvidia-nvcomp-cu13==6.0.0.12"]
 where = ["."]
 include = [
     "roboevolve", "roboevolve.*", "script", "script.launch", "task", "task.supermarket", "task.kitchen", "task.lab", "config",
+    "task.autobio", "task.mobile", "task.tabletop", "script._collection", "plugin.eval", "plugin.eval.common",
     "plugin", "plugin.common", "plugin.check", "plugin.dataset", "plugin.dataset.common",
     "plugin.instrument", "plugin.interaction", "plugin.perception", "plugin.randomizer", "plugin.skill",
     "plugin.tool", "plugin.tool.check", "plugin.tool.planner", "plugin.tool.planner.common",
@@ -40,7 +41,9 @@ namespaces = false
 "script" = ["patches/*.patch"]
 "task.lab" = ["resources/*.png"]
 "roboevolve.engine.physics.mujoco_autobio" = ["dependencies/*.txt"]
-"config" = ["**/*.yml"]
+"roboevolve.engine.physics.newton" = ["mesh_runtime/install.py", "mesh_runtime/*.patch"]
+"roboevolve.engine.physics.lambdasim" = ["defaults.yml", "tasks/*.yml", "calibrations/*.yml", "setup-lambdasim.sh"]
+"config" = ["**/*.yml", "task_instruction/*/*.json"]
 "roboevolve.scene.sensor.sensors.utils" = ["environment.yml"]
 "plugin.tool.planner.pink_planner" = ["requirements.txt"]
 "plugin.tool.planner.curobo_planner" = ["pyproject.toml", "scripts/*.sh"]
