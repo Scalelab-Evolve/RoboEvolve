@@ -18,8 +18,14 @@ def _splat(positions: wp.array(dtype=wp.vec3), lower: wp.vec3, spacing: float,
         wp.atomic_add(field, i, j, k, weight * weight * weight)
 
 
+def _empty_surface(positions):
+    return positions[:0], positions.new_empty((0, 3), dtype=torch.int64), positions[:0]
+
+
 def liquid_mesh(positions, particle_spacing):
     """Return a smoothed iso-surface; particle positions and physics stay unchanged."""
+    if not len(positions):
+        return _empty_surface(positions)
     radius = 1.6 * particle_spacing
     lower = positions.amin(0) - radius
     upper = positions.amax(0) + radius
@@ -35,6 +41,8 @@ def liquid_mesh(positions, particle_spacing):
     surface = wp.MarchingCubes(*shape, domain_bounds_lower_corner=tuple(lower.tolist()),
                                domain_bounds_upper_corner=tuple(upper.tolist()))
     surface.surface(field, .65)
+    if not surface.verts.size:
+        return _empty_surface(positions)
     vertices = wp.to_torch(surface.verts)
     faces = wp.to_torch(surface.indices).reshape(-1, 3).to(torch.int64)[:, [0, 2, 1]]
     # A positive/negative smoothing pair removes voxel ridges with little shrinkage.
@@ -54,15 +62,25 @@ def liquid_mesh(positions, particle_spacing):
 
 
 class LiquidSurfaceWriter:
-    def __init__(self, stage, path, particle_spacing):
+    def __init__(self, stage, path, particle_spacing, bounds=None):
         from pxr import UsdGeom
         self.mesh = UsdGeom.Mesh(stage.GetPrimAtPath(path))
         self.particle_spacing = particle_spacing
+        self.bounds = torch.tensor(list(map(tuple, bounds))) if bounds is not None else None
 
     def write(self, particles):
         from pxr import Vt, UsdGeom
+        if self.bounds is not None:
+            self.bounds = self.bounds.to(particles)
+            low, high = self.bounds
+            particles = particles[((particles >= low) & (particles <= high)).all(dim=1)]
         vertices, faces, normals = liquid_mesh(particles, self.particle_spacing)
-        self.mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(vertices.cpu().numpy()))
+        points = Vt.Vec3fArray.FromNumpy(vertices.cpu().numpy())
+        self.mesh.GetPointsAttr().Set(points)
+        if len(points):
+            self.mesh.GetExtentAttr().Set(UsdGeom.PointBased.ComputeExtent(points))
+        else:
+            self.mesh.GetExtentAttr().Clear()
         self.mesh.GetFaceVertexCountsAttr().Set(Vt.IntArray.FromNumpy(torch.full((len(faces),), 3, dtype=torch.int32).numpy()))
         self.mesh.GetFaceVertexIndicesAttr().Set(Vt.IntArray.FromNumpy(faces.to(torch.int32).cpu().numpy().reshape(-1)))
         self.mesh.GetNormalsAttr().Set(Vt.Vec3fArray.FromNumpy(normals.cpu().numpy()))

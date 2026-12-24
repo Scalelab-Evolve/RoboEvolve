@@ -20,8 +20,10 @@ from .scheduler import *
 
 
 class SessionInterpreter:
-    def __init__(self, plugin_manager, *, placement_types=()):
+    def __init__(self, plugin_manager, *, placement_types=(), on_action=None, on_tool_end=None):
         self.plugin_manager = plugin_manager
+        self.on_action = on_action
+        self.on_tool_end = on_tool_end
         self.placement_types = tuple(placement_types)
         self.cursor = 0
         self.results = {}

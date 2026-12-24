@@ -10,6 +10,7 @@ import numpy as np
 from isaaclab import cloner
 from isaaclab.sim import MultiAssetSpawnerCfg
 
+from .newton_topology import uses_newton
 from .spawner import bind_resource_spawner
 from roboevolve.utils.pose import Pose
 
@@ -81,7 +82,9 @@ def configure_clone_layout(world, entities):
             # Different dimensions/pivots require separate native physics
             # properties even when joint/link topology is identical. Shared
             # PhysX replication can leave invalid link poses for some variants.
-            world.cfg.scene.replicate_physics = False
+            # MJWarp imports the selected prototypes in the native replication callback.
+            if not (uses_newton(world) and world.cfg.sim.physics.solver_cfg.solver_type == "mujoco_warp"):
+                world.cfg.scene.replicate_physics = False
         variants = []
         for resource, pose in unique:
             entry = world.layout_manager.load_actor(cfg.resource_type, resource)

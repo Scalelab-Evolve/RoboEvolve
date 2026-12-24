@@ -12,6 +12,7 @@ physics_backends = BackendRegistry("roboevolve.engine.physics", {
     "newton_mjwarp": "roboevolve.engine.physics.mujoco:MuJoCoPhysics",
     "newton_vbd": "roboevolve.engine.physics.newton:NewtonPhysics",
     "alphacore": "roboevolve.engine.physics.alphacore:AlphacorePhysics",
+    "lambdasim": "roboevolve.engine.physics.lambdasim:LambdaSimPhysics",
 })
 
 __all__ = ["PhysicsBackend", "StepResult", "UnsupportedCapabilityError", "physics_backends",

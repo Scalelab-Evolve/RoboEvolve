@@ -36,6 +36,8 @@ class PhysicsBackend(ABC):
     backend_id = "abstract"
     capabilities: frozenset[str] = frozenset()
 
+    scene_module: str | None = None
+
     def __init__(self, *, physics_dt: float, decimation: int = 1):
         if isinstance(physics_dt, bool) or not isfinite(physics_dt) or physics_dt <= 0:
             raise ValueError("physics_dt must be finite and positive")

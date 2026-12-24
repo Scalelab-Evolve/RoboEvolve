@@ -543,7 +543,7 @@ class RuntimeManager:
             self.register_session(session, session_id=instance_id, runtime_ids=(instance_id,))
             self.world_configs[instance_id] = task.cfg
         else:
-            from roboevolve.scene.scene import materialize_world_cfg
+            from roboevolve.runtime import materialize_world_cfg
             native = materialize_world_cfg(cfg)
             self.create_world(instance_id, native, self._factory(cfg.builder)(),
                               world_id=cfg.world_id or f"{instance_id}:world")

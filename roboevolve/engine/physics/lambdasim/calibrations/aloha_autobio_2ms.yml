@@ -1,0 +1,23 @@
+# MuJoCo AutoBio reference MJB; preserve the precision of the validated H16 setup.
+# Each pair is [time constant in s, damping ratio] for the joint stop, not drive Kp/Kd.
+source_sha256: 416f807030cab5228d5557bce19771d665400c30fe43c930d43233dc0909858f
+robot: robot
+embodiment: aloha-agilex
+dt: 0.002
+solref:
+  fl_joint1: [0.05514966324, 0.0952167958]
+  fl_joint2: [0.06876439601, 0.08527135849]
+  fl_joint3: [0.05482831597, 0.09549541771]
+  fl_joint4: [0.00534186326, 0.3059416711]
+  fl_joint5: [0.007441519294, 0.2592114508]
+  fl_joint6: [0.005870554596, 0.2918404043]
+  fl_joint7: [0.09207164496, 0.07369229198]
+  fl_joint8: [0.09244584292, 0.07354299724]
+  fr_joint1: [0.05514961109, 0.09521684796]
+  fr_joint2: [0.06876438111, 0.08527136594]
+  fr_joint3: [0.05482936651, 0.09549450874]
+  fr_joint4: [0.005341997836, 0.3059377968]
+  fr_joint5: [0.007441509981, 0.2592116296]
+  fr_joint6: [0.005870529916, 0.2918410301]
+  fr_joint7: [0.09207163006, 0.07369229943]
+  fr_joint8: [0.09244580567, 0.07354301214]

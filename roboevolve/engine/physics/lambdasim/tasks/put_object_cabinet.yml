@@ -1,0 +1,4 @@
+# The training floor catches dropped objects without changing the collection scene.
+enabled_by_default: false
+sim:
+  ground_plane: true

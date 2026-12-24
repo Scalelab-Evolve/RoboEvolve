@@ -1,0 +1,49 @@
+# Use this calibration only when explicitly requested.
+enabled_by_default: false
+when:
+  robot: {name: robot, embodiment: aloha-agilex-mobile}
+  robot_count: 1
+sim:
+  # Honor task-declared rigid actor mass (e.g. pizza_pan mass=0.09 kg instead of USD default 0.145 kg).
+  apply_rigid_mass: true
+  solver_cfg:
+    cone: elliptic
+    impratio: 3.0
+    iterations: 50
+    jacobian: sparse
+  # Align contact model with Newton/MuJoCo-Warp defaults (condim=3, solref=[0.02, 1.0], mu=1.0).
+  contact_cfg:
+    condim: 3
+    friction: [1.0, 0.005, 0.0001]
+    solref: [0.02, 1.0]
+  robot_overrides:
+    aloha-agilex-mobile:
+      # Override the legacy has_oven 100 N pinch boost so fingers retain pan/handle grip without
+      # locking the rotating door handle or dragging the pan back out on withdraw.
+      gripper_max_force: 55.0
+      # Tight deadband (policy-scale 0.008 m/s, 0.010 rad/s at scale=2.0) blocks >99.5% of
+      # post-docking policy velocity noise (p99=0.005) without clipping approach steering.
+      chassis_deadband: [0.004, 0.005]
+  actor_joint_overrides:
+    oven:
+      # Balance door_02 gravity torque (1.68*sin(theta) N*m) in MuJoCo's single-frictionloss model:
+      # low resistance near 30 deg for clean pull-open, full 2.0 N*m closing assist above 64 deg,
+      # and zero 90 deg flops.
+      door:
+        stiffness: 1.8
+        damping: 0.15
+        dynamic_friction: 0.05
+  contact_rules:
+    # Match aloha-agilex-mobile USD fingertip friction (~0.75) with condim=3 so fingers
+    # release cleanly during withdraw with zero pan drag.
+    fingers:
+      robot: robot
+      links: [fl_link7, fl_link8, fr_link7, fr_link8]
+      condim: 3
+      friction: [0.75, 0.005, 0.0001]
+      priority: 1
+    # Metal pan on metal oven rack slides cleanly during seat_pizza.
+    metal_pan_oven:
+      actors: [oven, pizza_pan]
+      condim: 3
+      friction: [0.18, 0.002, 0.0001]

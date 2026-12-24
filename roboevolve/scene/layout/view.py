@@ -93,13 +93,20 @@ class BuildView:
                 return done.value
             response = self.execute(command)
 
-    def execute(self, command):
+    def execute(self, command, *, actor_poses=None):
         self._require_mutable()
         envs = tuple(range(self.num_envs)) if command.env_ids is None else command.env_ids
         if command.expected_revision not in (None, self.revision):
             raise RuntimeError("Stale layout interaction; read a fresh observation and resolve again")
         if envs != tuple(range(self.num_envs)):
             raise ValueError("Construction commands must describe the complete env assignment")
+        actor_poses = actor_poses or {}
+        if actor_poses and (not isinstance(command, CreateScene) or isinstance(command, ReplaceScene)):
+            raise ValueError("Joint actor moves require a creation command")
+        for name, pose in actor_poses.items():
+            if (name not in self._actors or not isinstance(pose, Pose) or pose[:].shape != (self.num_envs, 7)
+                    or not torch.isfinite(pose[:]).all()):
+                raise ValueError(f"Joint placement needs one pose per env for existing actor {name!r}")
         if isinstance(command, CreateScene):
             pending_robots = {}
             all_names = [item.name for item in command.actors] + [item['name'] for item in command.robots]
@@ -128,6 +135,9 @@ class BuildView:
                     surface_bounds=None if bounds is None else bounds * scale[:, None, :2],
                     collision_spec=None,
                     exists=torch.ones(self.num_envs, dtype=torch.bool)))
+            for name, pose in actor_poses.items():
+                self._actors[name] = replace(self._actors[name], pose=pose)
+                self._objects['actor', name] = {**self._objects['actor', name], "pose": pose[:]}
             for name, (declaration, obj) in pending.items():
                 self._actors[name] = declaration
                 self._objects['actor', name] = obj

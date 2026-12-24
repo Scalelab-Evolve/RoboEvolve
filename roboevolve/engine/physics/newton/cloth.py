@@ -1,4 +1,6 @@
 """Newton VBD cloth as a subsolver; rigid poses come from the primary backend."""
+from inspect import signature
+
 import torch
 
 
@@ -26,12 +28,23 @@ class NewtonCloth:
             builder.add_shape_mesh(body, mesh=newton.Mesh(mesh.points.numpy(), mesh.triangles.numpy().reshape(-1)))
         builder.color(include_bending=True)
         self.model = builder.finalize(device=device)
-        self.collision = newton.CollisionPipeline(self.model, broad_phase='nxn', soft_contact_gap=.003)
+        integrated_collision = 'collision_pipeline' in signature(newton.solvers.SolverVBD).parameters
+        gap_key = 'soft_contact_gap' if integrated_collision else 'soft_contact_margin'
+        self.collision = newton.CollisionPipeline(self.model, broad_phase='nxn', **{gap_key: .003})
         solver_options = dict(iterations=10, particle_enable_self_contact=True,
                               particle_self_contact_margin=.003, particle_self_contact_gap=.002)
         solver_options.update(options)
-        self.solver = newton.solvers.SolverVBD(self.model, integrate_with_external_rigid_solver=True,
-                                              collision_pipeline=self.collision, **solver_options)
+        if integrated_collision:
+            solver_options['collision_pipeline'] = self.collision
+            self.contacts = None
+        else:
+            # Newton 1.5 names interaction distance "radius" and total detection distance "margin".
+            gap = solver_options.pop('particle_self_contact_gap')
+            if 'particle_self_contact_radius' not in solver_options:
+                solver_options['particle_self_contact_radius'] = solver_options['particle_self_contact_margin']
+                solver_options['particle_self_contact_margin'] += gap
+            self.contacts = self.collision.contacts()
+        self.solver = newton.solvers.SolverVBD(self.model, integrate_with_external_rigid_solver=True, **solver_options)
         self.state, self.next_state = self.model.state(), self.model.state()
         self.control = self.model.control()
         self.mass = wp.to_torch(self.model.particle_mass)
@@ -76,7 +89,9 @@ class NewtonCloth:
             self.positions[ids] = targets
         torch.cuda.synchronize(self.device)
         self.state.clear_forces()
-        self.solver.step(self.state, self.next_state, self.control, None, dt)
+        if self.contacts is not None:
+            self.collision.collide(self.state, self.contacts)
+        self.solver.step(self.state, self.next_state, self.control, self.contacts, dt)
         self.state, self.next_state = self.next_state, self.state
         wp.synchronize_device(self.device)
         for ids, velocities in pin_velocities:
@@ -95,5 +110,5 @@ class NewtonCloth:
         wp.synchronize_device(self.device)
 
     def close(self):
-        self.solver = self.model = self.collision = self.state = self.next_state = self.control = None
+        self.solver = self.model = self.collision = self.contacts = self.state = self.next_state = self.control = None
         self.mass = self.inverse_mass = self.rest_mass = self.rest_inverse_mass = None

@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 
 from ..base_actor import BaseActor, BaseActorCfg
-from roboevolve.engine.physics.particles.fluid_assets import FluidContainer
+from roboevolve.engine.physics.particles.fluid_assets import FluidContainer, initialize_particles, surface_boundary
 from roboevolve.engine.physics.particles.system import ParticleSystem, transform_points
 from roboevolve.utils.pose import Pose
 
@@ -22,6 +22,19 @@ class FluidCfg(BaseActorCfg):
     solver: str = 'lambdasim_df_sph'
     solver_options: dict = field(default_factory=dict)
     max_dt: float = 1/240
+    support_surface: str | None = None
+    appearance_material: str | None = None
+
+    # Preserve the legacy section sampler unless the task selects a mode.
+    initialization_mode: str | None = None
+
+    def material_ids(self, container):
+        """Resolve the solver preset and optical asset for one source vessel."""
+        physical = self.material or container['material']['id']
+        appearance = self.appearance_material
+        if appearance == 'container':
+            appearance = container['material']['id']
+        return physical, appearance or physical
 
 
 class FluidActor(BaseActor):
@@ -43,7 +56,12 @@ class FluidActor(BaseActor):
         if (not math.isfinite(self.cfg.volume_ml) or self.cfg.volume_ml <= 0
                 or not math.isfinite(self.cfg.max_dt) or self.cfg.max_dt <= 0):
             raise ValueError('Fluid volume_ml and max_dt must be positive and finite')
-        if self.cfg.solver != 'lambdasim_df_sph':
+        mpm = self.cfg.solver == 'newton_implicit_mpm'
+        if mpm:
+            from roboevolve.engine.physics.newton.fluid import NewtonMPMFluid as FluidSolver
+        elif self.cfg.solver == 'lambdasim_df_sph':
+            from roboevolve.engine.physics.alphacore.fluid import SPHFluid as FluidSolver
+        else:
             raise ValueError(f'Unknown fluid solver: {self.cfg.solver}')
         if self.cfg.pose is not None:
             raise ValueError('Fluid placement follows its container; declare a pose on the container')
@@ -62,25 +80,42 @@ class FluidActor(BaseActor):
                                  for actor in self.boundaries)
         catalog_root = world.layout_manager.assets_root/'objects'/'liquid'
         catalog = json.loads((catalog_root/'catalog.json').read_text())['materials']
-        self.material_ids = tuple(self.cfg.material or source.metadata['material']['id'] for source in sources)
+        if mpm:
+            self.material_ids, self.appearance_ids = zip(*(self.cfg.material_ids(source.metadata) for source in sources))
+        else:
+            self.material_ids = tuple(self.cfg.material or source.metadata['material']['id'] for source in sources)
         materials = tuple(catalog[name] for name in self.material_ids)
         sizes = tuple(row['initial']['particle_size_m'] for row in materials)
+        if mpm and self.cfg.support_surface is not None:
+            support = self._owner.get(self.cfg.support_surface)
+            entries = (world.layout_manager.load_actor(support.cfg.resource_type, path)
+                       for path in self._asset_paths(support))
+            surfaces = tuple(surface_boundary(entry.metadata['surface'], support.scale, size)
+                             for entry, size in zip(entries, sizes, strict=True))
+            self.boundaries += (support,)
+            container_assets += (surfaces,)
         counts = tuple(round(self.cfg.volume_ml/(size**3*1e6)) for size in sizes)
         if len(set(counts)) != 1 or counts[0] < 1:
             raise ValueError('Fluid batch must have one positive particle count across materials')
-        self.local_points = torch.stack([torch.tensor(source.sample(size, count), device=self.device)
-            for source, size, count in zip(sources, sizes, counts)])
+        points = (initialize_particles(source, size, count, self.cfg.initialization_mode) if mpm
+                  else source.sample(size, count) for source, size, count in zip(sources, sizes, counts))
+        self.local_points = torch.stack([torch.tensor(row, device=self.device) for row in points])
         self.geometric_volume_ml = tuple(size**3*1e6 for size in sizes)
-        from roboevolve.engine.physics.alphacore.fluid import SPHFluid
         poses = self._collider_poses()
         positions = self._reset_positions()
-        solvers = [SPHFluid(positions[env], tuple(batch[env] for batch in container_assets), poses[env],
+        solvers = [FluidSolver(positions[env], tuple(batch[env] for batch in container_assets), poses[env],
             device=self.device, material=material['initial'], options=self.cfg.solver_options)
             for env, material in enumerate(materials)]
         from roboevolve.engine.renderer._isaaclab.geometry import create_fluid_points
         geometry_ids = tuple(path+'/particles' for path in self.prim_paths)
-        for path, size, material in zip(geometry_ids, sizes, materials):
-            create_fluid_points(world.sim.stage, path, count=counts[0], diameter=size,
+        for env, (path, size, material) in enumerate(zip(geometry_ids, sizes, materials)):
+            bounds = None
+            if mpm:
+                material = catalog[self.appearance_ids[env]]
+                origin = world.scene.env_origins[env]
+                options = solvers[env].options
+                bounds = (origin.new_tensor((options.neighbor_domain_lower, options.neighbor_domain_upper)) + origin).tolist()
+            create_fluid_points(world.sim.stage, path, count=counts[0], diameter=size, surface_bounds=bounds,
                                 material_path=catalog_root/material['usd'], material_prim=material['prim_path'])
         self.system = ParticleSystem(solvers, geometry_ids=geometry_ids, origins=world.scene.env_origins,
             collider_poses=self._collider_poses, max_dt=self.cfg.max_dt, reset_positions=self._reset_positions)

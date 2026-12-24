@@ -1,9 +1,4 @@
-"""Explicit driver boundary for a borrowed LambdaRenderer.
-
-The delivered LambdaSim repository contains call sites, not path-tracer's SDK.
-Buffer update, output normalization and temporal reset therefore remain explicit
-callbacks supplied by the SDK integration, never inferred from NumPy shapes.
-"""
+"""Borrow a caller-owned LambdaRenderer through explicit buffer and reset callbacks."""
 from __future__ import annotations
 
 from dataclasses import dataclass

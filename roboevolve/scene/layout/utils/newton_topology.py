@@ -8,23 +8,27 @@ def uses_newton(world):
 
 
 def validate_resources(world, configs):
-    """Reject unsupported MuJoCo mesh batches before mutating a live stage.
-
-    MuJoCo Warp converts the first world's mesh topology and shares it across
-    worlds. Matching body counts alone cannot prove different meshes safe.
-    Newton VBD uses each world's collision geometry and has no such restriction.
-    """
+    """Gate mixed rigid assets on the GPU solver's per-world geom mapping."""
     if not uses_newton(world):
         return
-    if world.cfg.sim.physics.solver_cfg.solver_type != 'mujoco_warp':
+    solver = world.cfg.sim.physics.solver_cfg
+    if solver.solver_type != "mujoco_warp":
         return
-    for cfg in configs:
-        if len(set(cfg.resource_paths)) > 1:
-            raise ValueError(
-                f"Newton MuJoCo Warp requires one mesh asset per actor batch ({cfg.name!r}); "
-                "use homogeneous env batches or Newton VBD for different assets in one batch. "
-                "Sharing the first env's collision mesh would not simulate the selected assets."
-            )
+    mixed = [cfg for cfg in configs if len(set(cfg.resource_paths)) > 1]
+    if not mixed:
+        return
+    from importlib.util import find_spec
+
+    # Earlier Newton releases silently reuse the first world's mesh even
+    # when shape counts match. Native construction validates joint/geom layout.
+    if (getattr(solver, "use_mujoco_cpu", False)
+            or getattr(solver, "separate_worlds", None) is False
+            or find_spec("newton._src.solvers.mujoco.geometry") is None):
+        names = ", ".join(cfg.name for cfg in mixed)
+        raise ValueError(
+            f"Mixed collision assets ({names}) require GPU newton_mjwarp with "
+            "per-world geometry support and separate worlds; install the project mesh runtime."
+        )
 
 
 def align_fixed_world_anchors(stage, roots):
