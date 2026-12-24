@@ -22,17 +22,23 @@ class CameraMount:
     object_ids: tuple[str | None, ...]
     local_transforms: torch.Tensor
 
-    def world_transforms(self, frame: SceneFrame) -> torch.Tensor:
+    def world_transforms(self, frame: SceneFrame, *, env_ids=None) -> torch.Tensor:
         import torch
 
         frame.ready.wait()
+        names, local = self.object_ids, self.local_transforms
+        if env_ids is not None:
+            names = tuple(names[i] for i in env_ids)
+            local = local[list(env_ids)]
+        if all(name is None for name in names):
+            return local.clone() if env_ids is None else local
         indices = {name: index for index, name in enumerate(frame.layout.transform_ids)}
-        parents = torch.stack([
-            torch.eye(4, dtype=self.local_transforms.dtype, device=self.local_transforms.device)
-            if name is None else frame.transforms[indices[name]]
-            for name in self.object_ids
-        ])
-        return parents @ self.local_transforms
+        if None not in names:
+            parents = frame.transforms[[indices[name] for name in names]]
+        else:
+            identity = torch.eye(4, dtype=local.dtype, device=local.device)
+            parents = torch.stack([identity if name is None else frame.transforms[indices[name]] for name in names])
+        return parents @ local
 
 
 @dataclass

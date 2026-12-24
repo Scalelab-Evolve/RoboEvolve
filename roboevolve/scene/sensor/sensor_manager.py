@@ -49,6 +49,7 @@ class SensorManager:
         self._configs: dict[str, Any] = {}
         self._declarations: dict[str, Any] = {}
         self._samples: dict[str, Any] = {}
+        self._camera_rows: dict[str, set[int]] = {}
         self._capture_plan: tuple[str, ...] | None = None
         self._requests: set[str] = set()
         self._state: Any = None
@@ -279,7 +280,7 @@ class SensorManager:
         self._publish_instance_paths()
         self._initialized = True
 
-    def _read_data(self, name: str, data: Any = None) -> Any:
+    def _read_data(self, name: str, data: Any = None, *, publish=True) -> Any:
         if data is None:
             data = self.get(name).data
         state = self._state
@@ -292,7 +293,8 @@ class SensorManager:
             resource_generation=0 if self.world is None else int(self.world.resource_generation),
             topology_generation=0 if self.world is None else int(self.world.topology_generation),
         )
-        self._samples[name] = sample
+        if publish:
+            self._samples[name] = sample
         return sample
 
     def rebind(self, *, sim: Any, scene: Any) -> None:
@@ -324,30 +326,53 @@ class SensorManager:
             if name not in self._wrappers:
                 self.wrap(name, config)
 
-    def submit_rgb(self, names, consume=None, *, all_channels=False):
+    def submit_camera_shards(self, fields, *, env_ids):
+        """Select explicit image channels before exposing each worker's owned batch."""
+        for name, channel in fields.values():
+            camera = self._natives.get(name)
+            if (not isinstance(camera, CameraSensor) or name in self._wrappers
+                    or channel not in camera.cfg.data_types):
+                raise ValueError(f"Not a native camera channel: {name}/{channel}")
+
+        def select(shards):
+            return {rows: {key: images[name][channel] for key, (name, channel) in fields.items()}
+                    for rows, images in shards.items()}
+
+        names = tuple(dict.fromkeys(name for name, _ in fields.values()))
+        future = self.submit_rgb(names, select, env_ids=env_ids, all_channels=True, sharded=True)
+        if future is None:
+            raise ValueError("Camera shards require pipelined resident OVRTX cameras")
+        return future
+
+    def submit_rgb(self, names, consume=None, *, all_channels=False, env_ids=None, sharded=False):
         """Queue OVRTX camera tiles, or return None for the regular sensor path.
 
         Only the owner reads scene data. A single receiver copies every tile
-        before releasing the worker's shared buffers. Futures contain CPU tensors
-        indexed by sensor name and then environment, in declaration order.
+        before releasing the worker's shared buffers. Futures contain owned tensors on the World device
+        indexed by sensor name and then environment, in requested order. With
+        sharded=True each environment tuple maps to its worker-local batch instead.
         """
         self._check_open()
         names = tuple(dict.fromkeys(names))
         if not names or not getattr(self.world.cfg, "render", {}).get("pipeline", True):
             return None
+        rows = None if env_ids is None else select_env_ids(env_ids, self._env_nums)
         # The native tiles of an opted-in wrapper may be prefetched, but never
         # delivered as the wrapper's output. sample() applies its processing.
         if any(name in self._wrappers and not (
             all_channels and getattr(self._wrappers[name], "prefetch_native_rgb", False)
         ) for name in names):
             return None
-        if self._prefetched_rgb is not None and not all_channels and set(names).issubset(self._stream_names):
+        if (not sharded and self._prefetched_rgb is not None and not all_channels
+                and set(names).issubset(self._stream_names)):
             # Preview and recording can share a command snapshot without a second render.
             snapshot = self._prefetched_rgb
 
             def select_rgb():
                 channels = snapshot.result()
                 images = {name: channels[name]["rgb"] for name in names}
+                if rows is not None:
+                    images = {k: v[list(rows)] for k, v in images.items()}
                 return images if consume is None else consume(images)
 
             return self._rgb_executor.submit(select_rgb)
@@ -359,12 +384,28 @@ class SensorManager:
         if any(c.renderer is not renderer for c in cameras) or getattr(renderer, "backend_id", None) != "ovrtx":
             return None
         bridge = renderer.native
-        paths = {p for c in cameras for p in c.camera_paths}
-        if not bridge.engines or bridge.calibration_dirty or paths != bridge.camera_index.keys():
-            self.sample(names=names, force=True)
-        sizes = [len(c.camera_paths) for c in cameras]
+        resident = getattr(bridge, "resident_envs_per_worker", 0)
+        if sharded and not resident:
+            raise ValueError("Sharded output requires resident_envs_per_worker")
+        if rows is None and (bridge.env_batch_size or resident):
+            rows = select_env_ids(None, self._env_nums)
+        if rows is None:
+            paths = {p for c in cameras for p in c.camera_paths}
+            if not bridge.engines or bridge.calibration_dirty or paths != bridge.camera_index.keys():
+                self.sample(names=names, force=True)
+        sizes = [len(c.camera_paths) if rows is None else len(rows) for c in cameras]
         if self._rgb_executor is None:
             self._rgb_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ovrtx-receive")
+
+        device = getattr(self.world, "device_id", None)
+
+        def stack(tiles):
+            # Local IPC tiles are strided CUDA views. Ray and isolated workers
+            # deliver host arrays, which can be uploaded in one batch.
+            tensors = [torch.as_tensor(tile) for tile in tiles]
+            if all(t.device == tensors[0].device for t in tensors):
+                return torch.stack(tensors).to(device)
+            return torch.stack([t.to(device) for t in tensors])
 
         def copy_images(tiles):
             offset = 0
@@ -372,12 +413,30 @@ class SensorManager:
             for name, count in zip(names, sizes):
                 rows = tiles[offset:offset + count]
                 if all_channels:
-                    images[name] = {k: torch.stack([torch.from_numpy(t[k]) for t in rows]) for k in rows[0]}
+                    channels = {k: stack([t[k] for t in rows]) for k in rows[0]
+                                if k != "rgb" or "rgba" not in rows[0]}
+                    if "rgb" in rows[0] and "rgba" in rows[0]:
+                        channels["rgb"] = channels["rgba"][..., :3]
+                    images[name] = channels
                 else:
-                    images[name] = torch.stack([torch.from_numpy(t) for t in rows])
+                    images[name] = stack(rows)
                 offset += count
             return images if consume is None else consume(images)
 
+        if rows is not None:
+            active, options = rows, {}
+            if resident:
+                from roboevolve.engine.renderer.ovrtx.resident import selected_rows
+                from roboevolve.engine.renderer.ovrtx.transfer import CameraDelivery
+
+                active = selected_rows(rows, self._env_nums, resident)
+                target = torch.device("cpu" if device is None else device)
+                options["delivery"] = CameraDelivery(names, tuple(rows), target, sharded, consume)
+                options["available"] = tuple(c for c in self._natives.values()
+                                             if isinstance(c, CameraSensor) and c.renderer is renderer)
+            self.world.engine.prepare_capture(env_ids=active)
+            return bridge.submit_rows(self.world.engine.fabric.read(), cameras, rows, self._rgb_executor,
+                                      copy_images, all_channels=all_channels, **options)
         self.world.engine.prepare_capture()
         return bridge.submit_rgb(self.world.engine.fabric.read(), cameras, self._rgb_executor,
                                  copy_images, all_channels=all_channels)
@@ -388,6 +447,8 @@ class SensorManager:
         # even when a policy or recorder never requests their images.
         wrapped = [name for name, sensor in self._wrappers.items()
                    if getattr(sensor, "prefetch_native_rgb", False)]
+        if getattr(self.world.cfg, "render", {}).get("on_demand", False):
+            names = ()
         selected = tuple(dict.fromkeys([*names, *wrapped])) if names else ()
         if selected != self._stream_names:
             self._stream_names = selected
@@ -398,7 +459,7 @@ class SensorManager:
             self._prefetched_rgb = self.submit_rgb(self._stream_names, all_channels=True)
 
     def current_camera_frame(self, metadata, names):
-        """Borrow only the owned CPU result for this exact command revision."""
+        """Borrow only the owned result for this exact command revision."""
         if (self._prefetched_rgb is None or self._state is None
                 or self.world.world_id != metadata.get("world_id")
                 or self.world.revision != metadata.get("revision")
@@ -418,6 +479,12 @@ class SensorManager:
             if self._capture_plan is None or name in self._capture_plan or name in self._requests
         )
         pending = tuple(name for name in selected if force or name not in self._samples)
+        partial = {}
+        if self._use_camera_pool(pending):
+            rows = select_env_ids(env_ids, self._env_nums)
+            captured = self._capture_rows(pending, rows, force=force)
+            partial = {name: self._read_data(name, publish=False) for name in captured if name not in self._samples}
+            pending = tuple(name for name in pending if name not in captured)
         camera_groups, capture_groups = {}, {}
         now = 0. if self._state is None else float(self._state.simulation_time)
         for name in pending:
@@ -465,9 +532,62 @@ class SensorManager:
                 self._read_data(name)
         for name in selected:
             self._requests.discard(name)
-        return self._export_samples(selected, env_ids)
+        return self._export_samples(selected, env_ids, partial=partial)
+
+    def _use_camera_pool(self, names):
+        return (bool(names) and self.world is not None and self._prefetched_rgb is None
+                and any(getattr(self.world.cfg, "render", {}).get(k, 0) > 0
+                        for k in ("env_batch_size", "resident_envs_per_worker")))
+
+    def _capture_rows(self, names, rows, *, force=False):
+        """Commit only requested rows. Never expose a partial frame through collect()."""
+        from roboevolve.engine.renderer.backend import RenderResult
+
+        groups = {}
+        captured = set()
+        for name in names:
+            if not force and name in self._samples:
+                captured.add(name)
+                continue
+            camera = self._natives[name]
+            if (not isinstance(camera, CameraSensor) or name in self._wrappers
+                    or camera.cfg.update_period or "rgb" not in camera.cfg.data_types):
+                continue
+            cached = self._camera_rows.get(name, set())
+            missing = tuple(r for r in rows if force or r not in cached)
+            if missing:
+                groups.setdefault((id(camera.renderer), missing), []).append(name)
+            else:
+                captured.add(name)
+        for (_, missing), group in groups.items():
+            future = self.submit_rgb(group, all_channels=True, env_ids=missing)
+            if future is None:
+                continue
+            result = future.result()
+            now = 0. if self._state is None else float(self._state.simulation_time)
+            for name in group:
+                camera = self.camera(name)
+                mask = torch.zeros_like(camera.due(now))
+                mask[list(missing)] = True
+                camera.prepare_capture(mask, self.world.engine.fabric.read())
+                data = camera.data
+                for key, values in result[name].items():
+                    output = data.output[key]
+                    indices = torch.as_tensor(missing, device=output.device, dtype=torch.long)
+                    output.index_copy_(0, indices, values.to(output.device).reshape(len(missing), *output.shape[1:]))
+                camera.finish_capture(RenderResult(data.output, data.info))
+                camera.mark_captured(now, mask)
+                saved = self._camera_rows.setdefault(name, set())
+                saved.update(missing)
+                if len(saved) == self._env_nums:
+                    self._read_data(name)
+                captured.add(name)
+        return captured
 
     def prepare_observations(self, keys: tuple[str, ...]) -> None:
+        self.prepare_observation_rows(keys, env_ids=None)
+
+    def prepare_observation_rows(self, keys: tuple[str, ...], *, env_ids) -> None:
         """Capture only sensors explicitly requested by one Observation batch."""
         names = []
         for key in keys:
@@ -475,6 +595,10 @@ class SensorManager:
             name = variables["name"]
             if name in self._sensors and name not in names:
                 names.append(name)
+        if self._use_camera_pool(names) and env_ids is not None:
+            rows = select_env_ids(env_ids, self._env_nums)
+            captured = self._capture_rows(names, rows)
+            names = [n for n in names if n not in captured]
         if names:
             self.sample(names=tuple(names))
 
@@ -501,9 +625,11 @@ class SensorManager:
         self._prefetched_rgb = None
         if names is None:
             self._samples.clear()
+            self._camera_rows.clear()
         else:
             for name in self._normalize_names(names):
                 self._samples.pop(name, None)
+                self._camera_rows.pop(name, None)
 
     @staticmethod
     def _lookup(payload: Any, field: str) -> Any:
@@ -529,8 +655,14 @@ class SensorManager:
     def _read_sensor(self, name, field, env_ids):
         self.get(name)
         if name not in self._samples:
-            self.sample(names=(name,))
-        value = self._lookup(self._samples[name].payload, field)
+            if self._use_camera_pool((name,)) and env_ids is not None:
+                env_ids = select_env_ids(env_ids, self._env_nums)
+                if name not in self._capture_rows((name,), env_ids):
+                    self.sample(names=(name,))
+            else:
+                self.sample(names=(name,))
+        payload = self._samples[name].payload if name in self._samples else self.camera(name).data
+        value = self._lookup(payload, field)
         value = self._as_tensor(value)
         return self._select_tensor(value, env_ids)
 
@@ -553,6 +685,8 @@ class SensorManager:
         if env_ids is None:
             return value
         selected = select_env_ids(env_ids, count)
+        if selected == tuple(range(count)):
+            return value
         indices = torch.as_tensor(selected, dtype=torch.long, device=value.device)
         return value.index_select(0, indices)
 
@@ -571,15 +705,16 @@ class SensorManager:
         # image dimensions, strings, etc.); keep it as native metadata.
         return payload
 
-    def _export_samples(self, names: Any, env_ids: Any) -> dict[str, SensorSample]:
+    def _export_samples(self, names: Any, env_ids: Any, *, partial=None) -> dict[str, SensorSample]:
         if env_ids is None:
             return {name: self._samples[name] for name in names}
         if self._env_nums is None:
             raise RuntimeError("Initialize SensorManager before selecting environments.")
         selected = select_env_ids(env_ids, self._env_nums)
+        samples = self._samples | partial if partial else self._samples
         return {
-            name: replace(self._samples[name],
-                          payload=self._select_payload(self._samples[name].payload, selected),
+            name: replace(samples[name],
+                          payload=self._select_payload(samples[name].payload, selected),
                           env_ids=selected)
             for name in names
         }
@@ -590,6 +725,7 @@ class SensorManager:
             if isinstance(native, CameraSensor):
                 native.invalidate(env_ids)
         self._samples.clear()
+        self._camera_rows.clear()
         for wrapper in self._wrappers.values():
             wrapper.invalidate()
             reset_envs = getattr(wrapper, "reset_envs", None)

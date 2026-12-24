@@ -126,6 +126,9 @@ def decode_centered_barcode(rgb):
 class BarcodeScannerCfg:
     """Add current and last successful Code 39 readings to an RGB sensor."""
 
+    # The camera and transient decoder state are implementation details.
+    public_fields = ("result",)
+
     @property
     def output_fields(self):
         return ("raw_rgb", "current_code", "result")

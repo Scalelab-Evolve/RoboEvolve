@@ -1,15 +1,18 @@
 """Clear an occupied freezer facing and sort one misplaced bottle into it."""
 from functools import cached_property
 
+import torch
 
 from plugin.check import FINISH, Check
 from roboevolve.utils.pose import Pose
 from task.registry import task
 
 from .common import (
-    BaseSupermarketTask, DEPTH_PITCH, DRINKS, FREEZER_BASE_JITTER, FREEZER_LANES, FREEZER_ROBOT_POSE, FreezerEpisode,
-    FreezerObservations, LEVEL_Z, add_bottles, bottle_pose,
-    configure_freezer, declare_bottle_contacts, freezer_door_options, freezer_station, milestone, settled_states,
+    FREEZER_BASE_JITTER, FREEZER_ROBOT_POSE, FreezerObservations, configure_freezer, declare_bottle_contacts, freezer_door_options, add_bottles,
+    DRINKS, FREEZER_LANES, FREEZER_SHELF_FRONT, FREEZER_SHELF_REAR, FREEZER_SHELF_X,
+    LEVEL_Z, freezer_station, FreezerEpisode, BaseSupermarketTask, bottle_pose,
+    milestone,
+    settled_states,
 )
 
 
@@ -29,7 +32,7 @@ class A_SortDrinks(BaseSupermarketTask):
     level_heights = LEVEL_Z
     rows = 7
     bottles = {f"{drink.sku}_{index}": drink for drink in DRINKS for index in range(63)}
-    contact_actors = tuple(f"{drink.sku}_{index}" for drink in DRINKS for index in (0, 1))
+    pickup_actors = contact_actors = tuple(f"{drink.sku}_{index}" for drink in DRINKS for index in (0, 1))
 
     def configure_world(self, cfg):
         super().configure_world(cfg)
@@ -90,15 +93,14 @@ class A_SortDrinks(BaseSupermarketTask):
 
     def correct_shelf(self, obs, pose):
         levels = [self.episodes[env].destination for env in obs.env_ids]
-        front = pose.new_tensor([self.cell(0., level)[1] for level in levels])
-        rear = pose.new_tensor([self.cell(0., level, self.rows - 1)[1] for level in levels])
+        radius, _ = self.freezer.target_dimensions(obs, pose)
         height = pose.new_tensor([self.level_heights[level] for level in levels])
-        half_lane = (FREEZER_LANES[1] - FREEZER_LANES[0]) / 2
+        # The prompt allows any matching shelf position, including unused end spaces.
         return (
-            (pose[:, 0] >= FREEZER_LANES[0] - half_lane)
-            & (pose[:, 0] <= FREEZER_LANES[-1] + half_lane)
-            & (pose[:, 1] >= rear - DEPTH_PITCH / 2)
-            & (pose[:, 1] <= front + DEPTH_PITCH / 2)
+            (pose[:, 0] - radius >= FREEZER_SHELF_X[0])
+            & (pose[:, 0] + radius <= FREEZER_SHELF_X[1])
+            & (pose[:, 1] - radius >= FREEZER_SHELF_REAR)
+            & (pose[:, 1] + radius <= FREEZER_SHELF_FRONT)
             & ((pose[:, 2] - height).abs() < .025)
             & (Pose(pose).R[:, 2, 2] > .985)
         )
@@ -106,19 +108,15 @@ class A_SortDrinks(BaseSupermarketTask):
     def neighbors_upright(self, obs):
         return self.freezer.protected_bottles_upright(obs, min_up=.92, drop=.035)
 
-    def grasp_route(self, obs):
-        return ["relocate" if held else "grasp" for held in self.freezer.target_held(obs, self.freezer.target_pose(obs))]
-
-    def relocate_route(self, obs):
-        return ["settle" if placed else "relocate"
-                for placed in self.correct_shelf(obs, self.freezer.target_pose(obs))]
-
-    def settle_route(self, obs):
+    def placement_route(self, obs, *, previously_lifted=False):
+        # Count the first valid release sample even if no previous tick caught the lift.
         pose = self.freezer.target_pose(obs)
         placed = self.correct_shelf(obs, pose)
         released = ~self.freezer.target_contacts(obs).any(dim=(1, 2))
         states = settled_states(obs, placed & released, pose[:, None], self.settle_anchors, "settle")
-        return [state if in_shelf else "relocate" for state, in_shelf in zip(states, placed)]
+        lifted = torch.ones_like(placed) if previously_lifted else self.freezer.lifted(obs)
+        return [state if there else "relocate" if up else "grasp"
+                for state, there, up in zip(states, placed, lifted)]
 
     @cached_property
     def check(self):
@@ -127,10 +125,11 @@ class A_SortDrinks(BaseSupermarketTask):
             final_check_score=20, final_check=self.neighbors_upright,
             process_nodes=(
                 milestone("grasp", 0, "Grasp the misplaced bottle.",
-                          transition=self.grasp_route, targets=("grasp", "relocate")),
-                milestone("relocate", 30, "The misplaced bottle has been grasped.",
-                          transition=self.relocate_route, targets=("relocate", "settle")),
+                          transition=self.placement_route, targets=("grasp", "relocate", "settle", FINISH)),
+                milestone("relocate", 30, "The misplaced bottle has been lifted.",
+                          transition=lambda obs: self.placement_route(obs, previously_lifted=True),
+                          targets=("relocate", "settle", FINISH)),
                 milestone("settle", 60, "Release the bottle on the shelf for matching drinks.",
-                          transition=self.settle_route, targets=("relocate", "settle", FINISH)),
+                          transition=self.placement_route, targets=("grasp", "relocate", "settle", FINISH)),
             ),
         )

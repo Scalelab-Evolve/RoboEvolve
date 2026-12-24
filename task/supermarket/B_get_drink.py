@@ -6,10 +6,10 @@ from plugin.check import FINISH, Check
 from task.registry import task
 
 from .common import (
-    BOLT_FROG, BREWSKI, BaseSupermarketTask, DRINKS, FREEZER_BASE_JITTER, FREEZER_ROBOT_POSE,
-    FreezerEpisode, FreezerObservations, LEVEL_Z, add_bottles, configure_freezer,
-    declare_bottle_contacts, freezer_door_options, freezer_station, milestone,
-    mixed_drink_layout, mixed_drink_stock, settled_states,
+    BOLT_FROG, BREWSKI, mixed_drink_layout, mixed_drink_stock,
+    DRINKS, FREEZER_BASE_JITTER, FREEZER_ROBOT_POSE, LEVEL_Z,
+    BaseSupermarketTask, FreezerEpisode, FreezerObservations, configure_freezer, declare_bottle_contacts, freezer_door_options,
+    milestone, add_bottles, freezer_station, settled_states,
 )
 
 
@@ -28,7 +28,7 @@ class B_GetDrink(BaseSupermarketTask):
     level_heights = LEVEL_Z
     shelves = (0, 1, 2)
     requested_drinks = (*DRINKS[:2], BREWSKI, BOLT_FROG)
-    contact_actors = tuple(drink.sku for drink in requested_drinks)
+    pickup_actors = contact_actors = tuple(drink.bottle_name for drink in requested_drinks)
 
     def configure_world(self, cfg):
         super().configure_world(cfg)
@@ -66,11 +66,15 @@ class B_GetDrink(BaseSupermarketTask):
         return FreezerObservations(self)
 
     def grasp_route(self, obs):
-        return ["extract" if grasped else "grasp" for grasped in self.freezer.grasp_at_source(obs)]
+        pose = self.freezer.target_pose(obs)
+        outside = self.freezer.taken(obs) & self.freezer.door_open(obs)
+        states = settled_states(obs, outside, pose[:, None], self.settle_anchors, "grasp", waiting="hold")
+        return [state if clear else "extract" if up else "grasp"
+                for state, clear, up in zip(states, outside, self.freezer.lifted_at_source(obs))]
 
     def extract_route(self, obs):
         pose = self.freezer.target_pose(obs)
-        held = self.freezer.target_held(obs, pose) & self.freezer.door_open(obs)
+        held = self.freezer.carried(obs, pose) & self.freezer.door_open(obs)
         clear = self.freezer.target_clear(obs, pose)
         states = settled_states(obs, held & clear, pose[:, None], self.settle_anchors, "extract", waiting="hold")
         return [state if grip else "grasp" for state, grip in zip(states, held)]
@@ -82,10 +86,10 @@ class B_GetDrink(BaseSupermarketTask):
             final_check_score=20, final_check=self.protected_bottles_upright,
             process_nodes=(
                 milestone("grasp", 0, "Find and grasp the requested drink on its shelf.",
-                          transition=self.grasp_route, targets=("grasp", "extract")),
+                          transition=self.grasp_route, targets=("grasp", "extract", "hold", FINISH)),
                 milestone("extract", 40, "Withdraw the requested drink while holding it.",
-                          transition=self.extract_route, targets=("grasp", "extract", "hold")),
-                milestone("hold", 60, "Hold the extracted drink steady for 20 physics steps.",
+                          transition=self.extract_route, targets=("grasp", "extract", "hold", FINISH)),
+                milestone("hold", 60, "Hold the extracted drink steady for 20 control steps.",
                           transition=self.extract_route, targets=("grasp", "extract", "hold", FINISH)),
             ),
         )

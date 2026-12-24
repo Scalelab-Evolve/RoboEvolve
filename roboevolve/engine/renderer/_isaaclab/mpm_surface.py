@@ -21,7 +21,7 @@ class MPMSurface:
         from pxr import Gf, Sdf, UsdGeom, UsdShade
 
         self.system = system
-        self.revision = -1
+        self.revisions = [-1] * len(paths)
         cooking_oil = material == "medium_viscosity_amber"
         self.fallback_frames = 0
         self.extractor = ParticleSurface(
@@ -80,9 +80,9 @@ class MPMSurface:
         capture = engine._prepare_capture
         render = engine._render_frame
 
-        def before_capture():
-            self.update()
-            return capture()
+        def before_capture(env_ids=None):
+            self.update(env_ids)
+            return capture(env_ids=env_ids)
 
         def before_render():
             self.update()
@@ -117,15 +117,18 @@ class MPMSurface:
         self.fallback_frames += 1
         return liquid_mesh(points, self.system.spacing)
 
-    def update(self):
+    def update(self, env_ids=None):
         import warp as wp
         from pxr import Vt
 
-        if self.revision == self.system.revision:
+        rows = range(len(self.meshes)) if env_ids is None else env_ids
+        pending = [row for row in rows if self.revisions[row] != self.system.revision]
+        if not pending:
             return
         positions = self.system.positions
         flags = self.system.flags
-        for env, mesh in enumerate(self.meshes):
+        for env in pending:
+            mesh = self.meshes[env]
             active = (flags[env] != 0) & positions[env].isfinite().all(dim=-1)
             points = positions[env, active].contiguous()
             if not len(points):
@@ -145,4 +148,5 @@ class MPMSurface:
             mesh.GetFaceVertexCountsAttr().Set(Vt.IntArray.FromNumpy(np.full(len(triangles) // 3, 3, np.int32)))
             mesh.GetNormalsAttr().Set(Vt.Vec3fArray.FromNumpy(normal_values))
             mesh.MakeVisible()
-        self.revision = self.system.revision
+        for env in pending:
+            self.revisions[env] = self.system.revision

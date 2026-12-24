@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from functools import wraps
+from functools import partial, wraps
 import hashlib
 import importlib.util
 import json
@@ -99,7 +99,9 @@ class ResourceManager:
         self._catalog: dict[tuple[str, str], tuple[Path, ...]] = {}
         self._robots: dict[Path, Any] = {}
         self._backgrounds: dict[tuple[str, Path], BackgroundResource] = {}
-        self._stage = stage
+        self._stage = None
+        self._structure = None
+        self._source_structures = {}
         self._instance_paths: dict[str, tuple[str, ...]] = {}
         self._bindings: dict[str, dict[str, InstanceBinding | str]] = {}
         self._path_listener = None
@@ -108,12 +110,15 @@ class ResourceManager:
         self._source_stages: dict[Path, Any] = {}
         self._collision_geometry = {}
         self._metadata_files = {}
+        self._validated_visuals = set()
         self._prepared = {}
         self._descriptions = {}
         self._processors = []
         from .utils.actor_normalization import normalized_actor_usd
-        self.register_processor("canonical_usd", normalized_actor_usd)
+        self.register_processor("canonical_usd", partial(normalized_actor_usd, open_source=self._open_source))
         self._closed = False
+        if stage is not None:
+            self.bind_stage(stage)
 
     def register_processor(self, name, processor):
         """Register resource preparation before any asset is prepared."""
@@ -162,12 +167,13 @@ class ResourceManager:
             return AssetInfoBatch(tuple(self.describe_actor(kind, path) for path in paths))
         entry = self.load_actor(kind, paths)
         if entry.resource not in self._descriptions:
-            from pxr import Usd, UsdGeom, UsdPhysics
+            from pxr import UsdGeom, UsdPhysics
+            from roboevolve.utils.usd_structure import schema_prims
             prepared = self.prepare_actor(entry)
             stage = self._open_source(prepared.resource.usd_path)
             root = stage.GetPrimAtPath(prepared.resource.source_prim_path)
             bodies = {prim.GetName(): str(prim.GetPath()).removeprefix(str(root.GetPath()))
-                      for prim in Usd.PrimRange(root) if prim.HasAPI(UsdPhysics.RigidBodyAPI)}
+                      for prim in schema_prims(root, UsdPhysics.RigidBodyAPI)}
             xforms = UsdGeom.XformCache()
             body_frames = {name: torch.tensor(xforms.GetLocalToWorldTransform(
                 stage.GetPrimAtPath(str(root.GetPath()) + body)), dtype=torch.float64).T
@@ -208,6 +214,7 @@ class ResourceManager:
         if not path.is_file():
             raise FileNotFoundError(path)
         self._actor_paths[key] = path
+        self._actor_paths[actor_type, str(path)] = path
         return path
 
     def actor_candidates(self, actor_type: str, pattern: str) -> tuple[Path, ...]:
@@ -361,6 +368,22 @@ class ResourceManager:
         if self._stage is not None and self._stage is not stage:
             raise ValueError("LayoutManager is already bound to a different Stage.")
         self._stage = stage
+        if self._structure is None and hasattr(stage, "GetPseudoRoot"):
+            from pxr import Tf, Usd
+            from roboevolve.utils.usd_structure import StageStructure
+            self._structure = StageStructure(stage)
+            self._path_listener = Tf.Notice.Register(Usd.Notice.ObjectsChanged,
+                                                     self._on_instance_paths_changed, stage)
+
+    def rigid_body_paths(self, stage):
+        """Resolve live bodies in USD order after clone creation, before native views exist."""
+        from pxr import UsdPhysics
+        self._check_open()
+        if stage is not self._stage:
+            raise ValueError("Rigid body lookup requires the bound stage")
+        paths = self._structure.paths(stage.GetPseudoRoot(), UsdPhysics.RigidBodyAPI, proxies=True)
+        return [path for path in paths if UsdPhysics.RigidBodyAPI(
+            stage.GetPrimAtPath(path)).GetRigidBodyEnabledAttr().Get() is not False]
 
     def instance_paths(self, expression: str, *, num_envs: int | None = None,
                        prim_paths=None) -> tuple[str, ...]:
@@ -379,12 +402,8 @@ class ResourceManager:
         if not isinstance(expression, str) or not expression.strip():
             raise ValueError("Instance path lookup requires a nonempty USD expression.")
         from isaaclab.cloner.cloner_cfg import expand_env_regex_ns
-        from pxr import Tf, Usd
 
         key = expand_env_regex_ns(expression)
-        if self._path_listener is None:
-            self._path_listener = Tf.Notice.Register(Usd.Notice.ObjectsChanged,
-                                                     self._on_instance_paths_changed, self._stage)
         cache = self._instance_paths
         if key not in cache:
             cache[key] = find_instance_paths(key, stage=self._stage)
@@ -411,13 +430,18 @@ class ResourceManager:
             self._bindings[kind].pop(name, None)
 
     def _on_instance_paths_changed(self, notice, stage):
-        if not self._instance_paths:
+        if not self._instance_paths and not self._structure.cache:
             return
-        # Transform and render-product property updates leave prim paths intact.
-        if (any(p.IsPrimPath() or p.IsAbsoluteRootPath() for p in notice.GetResyncedPaths())
-                or any((p.IsPrimPath() or p.IsAbsoluteRootPath()) and 'primOrder' in notice.GetChangedFields(p)
+        # Pose and render-product values change frequently without editing the tree.
+        resynced = notice.GetResyncedPaths()
+        if (any(p.IsPrimPath() or p.IsAbsoluteRootPath() for p in resynced)
+                or any((p.IsPrimPath() or p.IsAbsoluteRootPath())
+                       and set(notice.GetChangedFields(p)) & {"primOrder", "apiSchemas", "typeName"}
                        for p in notice.GetChangedInfoOnlyPaths())):
-            self._instance_paths = {}
+            self._instance_paths.clear()
+            self._structure.cache.clear()
+        elif any(p.name in self._structure.attributes for p in resynced):
+            self._structure.cache.clear()
 
     @staticmethod
     def _name(value: str | None, path: Path) -> str:
@@ -426,6 +450,23 @@ class ResourceManager:
             raise ValueError("Resource name must be a non-empty single path component.")
         return name
 
+    def validate_visual(self, path, inputs):
+        from .utils.visuals import _validate_asset
+
+        self._check_open()
+        key = path, inputs
+        if key not in self._validated_visuals:
+            _validate_asset(path, inputs, stage=self.source_stage(path))
+            self._validated_visuals.add(key)
+
+    def source_stage(self, path: str | Path) -> Any:
+        """Borrow a read-only asset stage for this catalog's lifetime."""
+        self._check_open()
+        path = Path(path)
+        if path not in self._source_stages:
+            path = path.resolve()
+        return self._open_source(path)
+
     def _open_source(self, path: Path) -> Any:
         _, Usd, _, _ = _pxr()
         stage = self._source_stages.get(path)
@@ -433,6 +474,8 @@ class ResourceManager:
             stage = Usd.Stage.Open(str(path))
             if stage is None:
                 raise ValueError(f"Unable to open USD asset: {path}")
+            from roboevolve.utils.usd_structure import StageStructure
+            self._source_structures[path] = StageStructure(stage)
             self._source_stages[path] = stage
         return stage
 
@@ -689,6 +732,8 @@ class ResourceManager:
         self._bindings.clear()
         self._collision_geometry.clear()
         self._metadata_files.clear()
+        self._validated_visuals.clear()
+        self._processors.clear()
         self._prepared.clear()
         self._descriptions.clear()
         self._backgrounds.clear()
@@ -699,6 +744,8 @@ class ResourceManager:
         self._resources.clear()
         self._bbox_cache.clear()
         self._source_stages.clear()
+        self._source_structures.clear()
+        self._structure = None
         self._closed = True
 
 

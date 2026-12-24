@@ -43,12 +43,12 @@ settings:
     anti_aliasing:
       method: fxaa
   hdr:
-    enabled: true
-    asset: warm_restaurant_2k.hdr
-    intensity: 650.0
-    exposure: 0.0
-    pose: [0, 0, 0, 0, 0, 0, 1]
+    enabled: false
   lights:
+  - name: white_dome
+    type: dome
+    intensity: 1300.0
+    color: [1.0, 1.0, 1.0]
   - name: key
     type: rect
     pose: [-1.2, -0.8, 2.8, 0, 0, 0, 1]

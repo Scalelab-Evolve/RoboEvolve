@@ -60,6 +60,7 @@ class A_PickDesignatedTube(BaseLabTask):
     def __init__(self, **options):
         options.setdefault("observation_keys", LAB_OBSERVATION_KEYS)
         super().__init__(**options)
+        self.cfg.observation_keys.extend(f"actor/{name}/bbox" for name in self.names)
         self.window = SettlingWindow(self.cfg, HOLD_SECONDS)
 
     def configure_world(self, cfg):
@@ -86,7 +87,7 @@ class A_PickDesignatedTube(BaseLabTask):
                     data_types=("rgb",),
                 )
             self.cfg.observation_keys.append("sensor/*/rgb")
-        finger_paths = ur5e_pad_paths(self.asset_resources.assets_root)
+        finger_paths = ur5e_pad_paths(self.asset_resources)
         self.create_sensor(TubeGraspSensorCfg(self.names, finger_paths).sensor("pick_grasp"))
         if self.cameras_enabled:
             self.add_camera(
@@ -189,21 +190,24 @@ class A_PickDesignatedTube(BaseLabTask):
             torch.maximum(bottom, top) + radius,
         )
         clear = (
-            (low[:, 2] > RACK_RIM + 0.003)
+            (low[:, 2] > RACK_RIM)
             | (low[:, 0] > RACK_HALF_X)
             | (high[:, 0] < -RACK_HALF_X)
             | (low[:, 1] > RACK_HALF_Y)
             | (high[:, 1] < -RACK_HALF_Y)
         )
         external = row_at(obs.read(SUPPORT_KEY).to(roots), target)
-        pads = obs.read(PAD_KEY).to(roots).reshape(len(roots), len(self.names), 2)
-        grasped = (row_at(pads, target) > 0).any(-1)
-        lifted = low[:, 2] > RACK_FLOOR + 0.005
-        outside = clear & lifted & (external == 0)
+        boxes = torch.stack([obs.read(f"actor/{name}/bbox") for name in self.names], dim=1)
+        rack_z = obs.read("actor/pick_rack/pose")[:, 2]
+        rise = row_at(boxes[:, :, 0], target)[:, 2] - rack_z - RACK_FLOOR
+        picked = rise > .005
+        lifted = rise > .020
+        # Rack origin is 30 mm above the bench. Use its local frame even for a lowered side exit.
+        outside = clear & (low[:, 2] > -.030) & (external == 0)
         held = self.window.observe(obs, outside & row_at(still, target))
         states = []
         for stable, out, lift, grasp in zip(
-            held, outside.tolist(), lifted.tolist(), grasped.tolist(), strict=True
+            held, outside.tolist(), lifted.tolist(), picked.tolist(), strict=True
         ):
             if stable:
                 states.append(FINISH)

@@ -1,7 +1,7 @@
 """Read three different shelf barcodes with a mobile ALOHA carrying the original gun."""
 
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
 from itertools import product
 
 import numpy as np
@@ -12,9 +12,11 @@ from plugin.randomizer import jitter_xy
 from roboevolve.scene.actor import configure_body
 from task.registry import task
 from .common import (
-    AISLE_JITTER, AISLE_POSE, BaseSupermarketTask, EXPIRY_ASSETS, EXPIRY_CODES, EXPIRY_PRODUCTS,
-    PAD_PATHS, ROOM, SCANNER_POLICY_KEYS, TASK_ASSETS,
-    TRAIN_HEIGHTS, add_scanner, barcode_center, gun_grasp, milestone, reads_item,
+    ROOM, EXPIRY_ASSETS, EXPIRY_CODES, EXPIRY_PRODUCTS, PAD_PATHS,
+    AISLE_JITTER, AISLE_POSE,
+    TASK_ASSETS, TRAIN_HEIGHTS,
+    BaseSupermarketTask, barcode_center, hands_near_box, milestone,
+    reads_item, add_scanner,
     settled_states, slot, upright_goods,
 )
 
@@ -47,7 +49,7 @@ class B_ScanInventory(BaseSupermarketTask):
         "sensor/right_camera",
         "sensor/scanner",
     )
-    default_policy_keys = SCANNER_POLICY_KEYS
+    pickup_actors = ("scanner",)
     base_jitter = AISLE_JITTER
     working_shelves = ((2, 0), (2, 1), (2, 2), (3, 0), (3, 1), (3, 2))
     robot_pose = AISLE_POSE
@@ -136,8 +138,11 @@ class B_ScanInventory(BaseSupermarketTask):
         home_z = poses.new_tensor([[self.episodes[env].poses[name][2] for name in names] for env in obs.env_ids])
         return upright_goods(poses, home_z, min_up=2 * .983**2 - 1, drop=.015).all(-1)
 
-    def scan(self, obs):
-        held = gun_grasp(obs).any(-1)
+    def scan(self, obs, *, picking=False):
+        box = obs.read("actor/scanner/bbox")
+        # Once lifted, the reader may descend to scan lower shelves.
+        held = hands_near_box(obs, box).any(1) & (box[:, 0, 2] > .10)
+        pickup = held & (box[:, 0, 2] >= TRAIN_HEIGHTS[1] + .010 - 1e-7) if picking else held
         counts = []
         for row, env in enumerate(obs.env_ids):
             history = self.scans.setdefault(env, set())
@@ -151,7 +156,7 @@ class B_ScanInventory(BaseSupermarketTask):
         valid = [count == len(SKUS) and grip for count, grip in zip(counts, held)]
         settled = settled_states(obs, valid, obs.read("actor/scanner/pose")[:, None], self.settle_anchors, "settle")
         return [("scan" if grip else "pick", "one", "two", state)[count]
-                for count, grip, state in zip(counts, held, settled)]
+                for count, grip, state in zip(counts, pickup, settled)]
 
     @cached_property
     def check(self):
@@ -165,7 +170,7 @@ class B_ScanInventory(BaseSupermarketTask):
                     state,
                     score,
                     state,
-                    transition=self.scan,
+                    transition=partial(self.scan, picking=state == "pick"),
                     targets=(*scores, FINISH),
                 )
                 for state, score in scores.items()

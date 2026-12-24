@@ -4,14 +4,15 @@ from functools import cached_property
 
 from plugin.check import FINISH, Check
 from plugin.randomizer import RandomSlots
-from plugin.tool.check import GraspTracker, measure_grasp, tipped_over
+from plugin.tool.check import tipped_over
 from task.registry import task
 
 from .common import (
-    AMBER, BaseSupermarketTask, DRINKS, Drink, FREEZER_BASE_JITTER, FREEZER_HANDS,
-    FREEZER_LANES, FREEZER_ROBOT_POSE, FreezerEpisode, FreezerObservations,
-    PICK_LANES, WINE, add_bottles, bottle_pose, configure_freezer,
-    declare_bottle_contacts, freezer_door_options, freezer_station, milestone,
+    AMBER, DRINKS, FREEZER_LANES, FREEZER_BASE_JITTER, FREEZER_ROBOT_POSE,
+    PICK_LANES, WINE,
+    BaseSupermarketTask, FreezerEpisode, Drink, FreezerObservations,
+    bottle_pose, configure_freezer, declare_bottle_contacts, freezer_door_options,
+    milestone, add_bottles, freezer_station,
 )
 
 @task("supermarket.A_get_drink", category="tabletop")
@@ -29,7 +30,7 @@ class A_GetDrink(BaseSupermarketTask):
     shelf = 1
     tip_angle_deg = 60.
     requested_drinks = DRINKS[:2]
-    contact_actors = tuple(drink.sku for drink in requested_drinks)
+    pickup_actors = contact_actors = tuple(drink.bottle_name for drink in requested_drinks)
 
     def configure_world(self, cfg):
         super().configure_world(cfg)
@@ -67,8 +68,6 @@ class A_GetDrink(BaseSupermarketTask):
         return add_bottles(self, layout, episode, rng, base=base, shift=shift)
 
     def reset_session(self, session, *, shuffle=False, episode_ids=None):
-        for tracker in self.grasp_trackers:
-            tracker.reset(session.env_ids)
         for env in session.env_ids:
             self.settle_anchors.pop(env, None)
         return super().reset_session(session, shuffle=shuffle, episode_ids=episode_ids)
@@ -82,36 +81,18 @@ class A_GetDrink(BaseSupermarketTask):
         """The two branded bottles share the first two rows with amber and water."""
         lanes = len(FREEZER_LANES)
         return {
-            **{drink.sku: drink for drink in self.requested_drinks},
+            **{drink.bottle_name: drink for drink in self.requested_drinks},
             **{f"amber_{i}": AMBER for i in range(lanes - 1)},
             **{f"water_{i}": DRINKS[2] for i in range(lanes - 1)},
             **{f"wine_{i}": WINE for i in range(lanes)},
         }
 
-    @cached_property
-    def grasp_trackers(self):
-        return tuple(GraspTracker(grace_steps=3, max_slip=.010, max_angle_deg=12, max_spread=.005)
-                     for _ in FREEZER_HANDS)
-
-    def _grasps(self, obs, pose, *, establish=False):
-        actor = self.freezer.grasp_actor(obs, pose)
-        return [
-            tracker.update(obs, measure_grasp(obs, actor, hand, max_distance=.070), establish=establish)
-            for hand, tracker in zip(FREEZER_HANDS, self.grasp_trackers, strict=True)
-        ]
-
-    def grasp_route(self, obs):
-        pose = self.freezer.target_pose(obs)
-        left, right = self._grasps(obs, pose, establish=True)
-        return ["extract" if grasped else "grasp" for grasped in (left.confirmed | right.confirmed)]
-
     def extract_route(self, obs):
         pose = self.freezer.target_pose(obs)
-        left, right = self._grasps(obs, pose)
-        held = left.maintained | right.maintained
-        extracted = (left.confirmed | right.confirmed) & self.freezer.target_clear(obs, pose) & (pose[:, 2] > .45)
-        return [FINISH if grip and clear else "extract" if grip else "grasp"
-                for grip, clear in zip(held, extracted)]
+        held = self.freezer.carried(obs, pose)
+        clear = self.freezer.target_clear(obs, pose)
+        return [FINISH if grip and outside else "extract" if grip else "grasp"
+                for grip, outside in zip(held, clear)]
 
     def target_upright(self, obs):
         return ~tipped_over(self.freezer.target_pose(obs), angle_deg=self.tip_angle_deg)
@@ -125,8 +106,8 @@ class A_GetDrink(BaseSupermarketTask):
             final_check_score=10, final_check=self.freezer.protected_bottles_upright,
             process_nodes=(
                 milestone("grasp", 0, "Find and grasp the requested bottle.",
-                        transition=self.grasp_route, targets=("grasp", "extract")),
-                milestone("extract", 40, "Requested bottle grasped. Hold it clear of the cabinet.",
+                        transitions={FINISH: self.freezer.taken, "extract": self.freezer.lifted}),
+                milestone("extract", 40, "Requested bottle lifted. Hold it clear of the cabinet.",
                         transition=self.extract_route, targets=("grasp", "extract", FINISH)),
             )
         )

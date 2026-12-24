@@ -1,0 +1,21 @@
+diff --git a/source/isaaclab_physx/isaaclab_physx/physics/physx_manager.py b/source/isaaclab_physx/isaaclab_physx/physics/physx_manager.py
+index b7cae7a8..1c87d071 100644
+--- a/source/isaaclab_physx/isaaclab_physx/physics/physx_manager.py
++++ b/source/isaaclab_physx/isaaclab_physx/physics/physx_manager.py
+@@ -1007,9 +1007,13 @@ class PhysxManager(PhysicsManager):
+         cls.backend = sim.get_or_create_backend(PhysxBackendCfg(stage_id=stage_id))
+         cls._scene_data_backend.backend = cls.backend
+         # omni.physics.tensors logs errors for an empty selection, so static scenes skip the request.
+-        prims = Usd.PrimRange.Stage(sim.stage, Usd.TraverseInstanceProxies())
+-        if any(prim.HasAPI(UsdPhysics.RigidBodyAPI) for prim in prims):
+-            view = cls.backend.simulation_view.create_rigid_body_view("/**")
++        resolver = getattr(sim, "rigid_body_path_resolver", None)
++        selection = resolver(sim.stage) if resolver is not None else None
++        if selection is None:
++            prims = Usd.PrimRange.Stage(sim.stage, Usd.TraverseInstanceProxies())
++            selection = "/**" if any(prim.HasAPI(UsdPhysics.RigidBodyAPI) for prim in prims) else []
++        if selection:
++            view = cls.backend.simulation_view.create_rigid_body_view(selection)
+             # PhysX returns a wrapper with no native handle for an empty selection.
+             cls._scene_data_backend._rigid_body_view = view if view._backend is not None else None
+             if view._backend is not None:

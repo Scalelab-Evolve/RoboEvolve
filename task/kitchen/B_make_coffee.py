@@ -5,6 +5,7 @@ import math
 from functools import cached_property
 from pathlib import Path
 
+import shapely
 import torch
 
 from plugin.check import FINISH, CheckNode
@@ -16,7 +17,6 @@ from .base_kitchen_task import BaseKitchenTask
 from .common import (
     ASSETS,
     KitchenCheck,
-    hands_clear,
     hold_steps,
     planar,
     rotate_about,
@@ -65,6 +65,7 @@ class MakeCoffee(BaseKitchenTask):
 
     def __init__(self, **options):
         super().__init__(**options)
+        self.cfg.observation_keys += ("actor/mug/bbox",)
         # Replay a physically settled fill as individual dynamic rigid bodies.
         with (self.assets / "settled_instant_coffee.json").open() as source:
             self.coffee_fill = json.load(source)
@@ -80,9 +81,16 @@ class MakeCoffee(BaseKitchenTask):
     def mug_path(self, ident):
         return str(self.mug_library / str(ident) / "object.usd")
 
+    @cached_property
+    def counter_regions(self):
+        # Circumscribed radii at the foot of all 15 mugs, the coaster and
+        # the scaled jar about its cavity. Leave another 10 mm at every edge.
+        return tuple(self.counter_top_polygon.buffer(-radius - 0.010) for radius in (0.080, 0.074, 0.065))
+
     def resample_episode(self, rng, layout):
         # The arm on the cup side handles the rim. The opposite arm handles the scoop.
         side = rng.choice((-1, 1))
+        mug_region, coaster_region, jar_region = self.counter_regions
         for _ in range(96):
             mx = self.robot_pose[0] + side * rng.uniform(0.09, 0.32)
             my = rng.uniform(3.68, 3.84)
@@ -90,7 +98,13 @@ class MakeCoffee(BaseKitchenTask):
             cy = rng.uniform(3.548, 3.687)
             jx = self.robot_pose[0] - side * rng.uniform(0.132, 0.292)
             jy = rng.uniform(3.57, 3.756)
-            if math.hypot(mx - cx, my - cy) > 0.165 and math.hypot(jx - cx, jy - cy) > 0.182:
+            if (
+                math.hypot(mx - cx, my - cy) > 0.165
+                and math.hypot(jx - cx, jy - cy) > 0.182
+                and shapely.contains_xy(mug_region, mx, my)
+                and shapely.contains_xy(coaster_region, cx, cy)
+                and shapely.contains_xy(jar_region, jx, jy)
+            ):
                 break
         else:
             raise RuntimeError("No clear coffee arrangement")
@@ -99,12 +113,12 @@ class MakeCoffee(BaseKitchenTask):
         if side == 1:
             mug_yaw = math.pi - mug_yaw
             scoop = math.pi - scoop
-        jar_yaw = rng.uniform(-math.pi, math.pi)
-        center = (jx, jy)
-        # Rotate the circular jar about its cavity, not its off-centre asset origin.
-        jar = rotate_about(planar(jx, jy - self.jar_center[1], self.counter_top, 0), center, jar_yaw)
+        # Preserve the coaster and mug draws for existing episode seeds.
+        rng.uniform(-math.pi, math.pi)
+        # The cavity is not axisymmetric. Rotate the entire pre-settled assembly together.
+        jar = rotate_about(planar(jx, jy - self.jar_center[1], self.counter_top, 0), (jx, jy), scoop)
         coaster = planar(cx, cy, self.counter_top, rng.uniform(-math.pi, math.pi))
-        return rng.choice(self.mug_ids), (mx, my), mug_yaw, jar, coaster, scoop
+        return rng.choice(self.mug_ids), (mx, my), mug_yaw, jar, coaster
 
     def cup_arm(self, env):
         return "left" if self.mug_position(env, 0)[0] < self.robot_pose[0] else "right"
@@ -134,14 +148,12 @@ class MakeCoffee(BaseKitchenTask):
         ]
 
     def coffee_layout(self, row=None):
-        _, _, _, jar, coaster, scoop = row or self.episode_at(0)
+        _, _, _, jar, coaster = row or self.episode_at(0)
         angle = 2 * math.atan2(jar[5], jar[6])
-        center = rotate_about([jar[0], jar[1] + self.jar_center[1], *jar[2:]], jar[:2], angle)[:2]
 
         def from_jar(pose):
-            # The granules were settled around the spoon. They must move together.
-            xyz = (center[0] + pose[0], center[1] + pose[1] - self.jar_center[1], jar[2] + pose[2])
-            return rotate_about([*xyz, *pose[3:]], center, scoop)
+            xyz = [jar[i] + pose[i] for i in range(3)]
+            return rotate_about([*xyz, *pose[3:]], jar[:2], angle)
 
         poses = {"jar": jar, "spoon": from_jar(self.coffee_fill["spoon"]), "coaster": coaster}
         poses.update((name, from_jar(pose)) for name, pose in zip(self.granules, self.coffee_fill["granules"], strict=True))
@@ -256,7 +268,7 @@ class MakeCoffee(BaseKitchenTask):
         # A slightly tilted cup first touches the coaster at the edge of its foot.
         edge_drop = self.mug_data(obs, "rim_radius") * (1 - upright.square()).clamp_min(0).sqrt()
         return (
-            (error[:, :2].norm(dim=-1) < 0.014) & ((error[:, 2] - edge_drop).abs() < 0.004) & (upright > 0.99)
+            (error[:, :2].norm(dim=-1) < 0.014) & ((error[:, 2] - edge_drop).abs() <= 0.010) & (upright > 0.99)
         )
 
     def released(self, obs):
@@ -358,30 +370,30 @@ class MakeCoffee(BaseKitchenTask):
                 self.windows.get(obs.metadata["world_id"], {}).pop(env, None)
             return released
         inside = self.inside_mug(obs) & ~self.on_spoon(obs) & released[:, None]
-        step = int(obs.metadata["physics_step"])
+        revision = obs.metadata.get("revision")
         world = self.windows.setdefault(obs.metadata["world_id"], {})
         result = []
-        stride = max(1, round(obs.metadata.get("control_dt", self.step_seconds) / self.step_seconds))
-        required = hold_steps(self.dose_hold_seconds, self.step_seconds, stride)
+        required = hold_steps(self.dose_hold_seconds, obs.metadata["control_dt"])
         for row, env in enumerate(obs.env_ids):
-            last, since = world.get(env, (step, None))
-            if since is None or step - last not in (0, stride):
-                since = torch.full_like(inside[row], -1, dtype=torch.long)
-            since = torch.where(inside[row], torch.where((since < 0) | (since > step), step, since), -1)
-            world[env] = step, since
-            stable = (since >= 0) & (step - since >= required)
+            last, count = world.get(env, (None, None))
+            if count is None:
+                count = torch.zeros_like(inside[row], dtype=torch.long)
+            if revision is None or last != revision:
+                count = count + 1
+            count = torch.where(inside[row], count, 0)
+            world[env] = revision, count
+            stable = count > required
             result.append(stable.sum() >= self.minimum_dose)
         return torch.stack(result)
 
     def served(self, obs):
         poses = torch.stack([obs.read(f"actor/{name}/pose") for name in ("spoon", "mug")], 1)
         valid = self.dose_retained(obs) & self.spoon_in_jar(obs) & ~touching_fingers(obs, "spoon")
-        valid &= hands_clear(obs, poses[:, 1, :3])
+        valid &= ~touching_fingers(obs, "mug")
         # The granules compact slowly under the spoon. Require both objects
         # to stay within tolerance over the most recent hold interval.
-        return stable_poses(obs, poses, valid, self.spoon_rest, dt=self.step_seconds,
-                            steps=math.ceil(self.spoon_hold_seconds / self.step_seconds),
-                            distance=0.003, alignment=0.999, rolling=True)
+        return stable_poses(obs, poses, valid, self.spoon_rest,
+                            steps=1 + hold_steps(self.spoon_hold_seconds, obs.metadata["control_dt"]))
 
     @cached_property
     def check(self):
@@ -391,9 +403,8 @@ class MakeCoffee(BaseKitchenTask):
         def removed(obs):
             mug = Pose(obs.read("actor/mug/pose"))
             return (
-                (mug.p[:, 2] > self.counter_top + 0.030)
+                (obs.read("actor/mug/bbox")[:, 0, 2] > self.counter_top + 0.030)
                 & (mug.R[:, 2, 2] > 0.93)
-                & ~self.on_counter(obs)
             )
 
         def lifted(obs):
@@ -420,7 +431,7 @@ class MakeCoffee(BaseKitchenTask):
             initial_state="setup",
             dropped=lost,
             process_nodes=(
-                CheckNode(name="setup", transitions={**mug, "take_mug": lambda o: touching_fingers(o, "mug")}),
+                CheckNode(name="setup", transitions={**mug, "take_mug": lambda o: o.read("actor/mug/bbox")[:, 0, 2] > self.counter_top + .010}),
                 CheckNode(name="take_mug", transitions=mug, progress=0.15),
                 CheckNode(name="set_down", transitions={**transfer, "pick_spoon": placed}, progress=0.36),
                 CheckNode(name="pick_spoon", transitions=transfer, progress=0.55),

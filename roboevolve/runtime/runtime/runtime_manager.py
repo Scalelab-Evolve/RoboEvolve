@@ -2,34 +2,43 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
 from copy import deepcopy
-from dataclasses import is_dataclass
+from dataclasses import dataclass, field, is_dataclass
 from importlib import import_module
 from pathlib import Path
-from typing import Any, TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
 from omegaconf import DictConfig, OmegaConf
-from roboevolve.utils.config import config_node, config_values
-from roboevolve.scene.world_cfg import WorldCfg as WorldLaunchCfg
 
-from roboevolve.runtime.runtime.world_registry import (
-    WorldRegistration, WorldView, WorldSelection, WorldBatchResult, WorldRegistry,
-)
 from roboevolve.interface.action_manager import ActionManager, ActionManagerCfg
-from roboevolve.observation.observation_manager import ObservationManager, ObservationManagerCfg
-from roboevolve.plugin.plugin_manager import PluginManager, PluginManagerCfg
-from roboevolve.runtime.service.service_manager import ServiceManager, ServiceManagerCfg
-
-
+from roboevolve.observation.observation_manager import (
+    ObservationManager,
+    ObservationManagerCfg,
+)
 from roboevolve.observation.utils.transport import (
-    ObservationRequest,
     RayObservationEndpoint,
     RuntimeObservationEndpoint,
+    map_packet_values,
+    pack_ray_responses,
+    pack_ray_value,
+    unpack_ray_responses,
+    unpack_ray_value,
 )
-
+from roboevolve.plugin.plugin_manager import PluginManager, PluginManagerCfg
+from roboevolve.runtime.runtime.world_registry import (
+    WorldBatchResult,
+    WorldRegistration,
+    WorldRegistry,
+    WorldSelection,
+    WorldView,
+)
+from roboevolve.runtime.service.service_manager import ServiceManager, ServiceManagerCfg
+from roboevolve.scene.world_cfg import WorldCfg as WorldLaunchCfg
+from roboevolve.utils.config import config_node, config_values
 
 if TYPE_CHECKING:
     from roboevolve.observation.observation import PerceptionRouter
+    from roboevolve.runtime.runtime import ObservationPacket, Runtime
     from roboevolve.scene.scene import EnvBuilder, WorldCfg, WorldState
 
 
@@ -125,24 +134,30 @@ class _RayRuntimeWorker:
         return self.runtime.apply_mutation(mutation)
 
     def snapshot(self) -> ObservationPacket:
-        return self.runtime.snapshot()
+        return map_packet_values(self.runtime.snapshot(), pack_ray_value)
 
     def observation_frame(self) -> Any:
         return self.runtime.observation_frame()
 
     def read_observations(self, requests: Any) -> Any:
-        return self.runtime.read_observations(requests)
+        return pack_ray_responses(self.runtime.read_observations(requests))
 
     def available_observation_keys(self, world_id: str = "world") -> tuple[str, ...]:
         return self.runtime.available_observation_keys(world_id)
 
     def close(self) -> None:
+        # Isaac Lab's Kit launcher may exit the process inside __exit__.
+        # Keep it alive until Ray reaps this dedicated actor, after the scene,
+        # child renderers, plugins and services have closed and acknowledged.
+        if getattr(self.runtime, "_launch_context", None) is not None and self.runtime.app_factory is None:
+            self._kit_context, self.runtime._launch_context = self.runtime._launch_context, None
         if hasattr(self, "manager"):
             self.manager.close()
         else:
             self.runtime.close()
 
     def configure_world(self, cfg):
+        cfg.device = self.runtime.device_id
         local_cfg = deepcopy(self.runtime.runtime_cfg)
         local_cfg.runtime_manager.use_ray = False
         self.manager = RuntimeManager(local_cfg, runtime_factory=lambda *_: self.runtime)
@@ -394,7 +409,12 @@ class RuntimeManager:
             raise ValueError("instance_id must be a non-empty string.")
         if instance_id in self.runtimes:
             raise ValueError(f"Runtime already exists: {instance_id!r}.")
-        devices = self._devices.setdefault(device_id, set())
+        options = {**self._ray_actor_options, **(actor_options or {})}
+        # A CUDA ordinal is local to its node. Ray enforces the actual GPU
+        # reservation even when different nodes both request cuda:0.
+        node = next((k for k in options.get("resources", {}) if k.startswith("node:")), None)
+        slot = f"{node}/{device_id}" if self.use_ray and node else device_id
+        devices = self._devices.setdefault(slot, set())
         if len(devices) >= self.device_capacity:
             raise RuntimeError(f"Device {device_id!r} has reached its Runtime capacity.")
 
@@ -407,8 +427,6 @@ class RuntimeManager:
             raise ValueError("RuntimeManager owns the RuntimeCfg binding")
         kwargs["runtime_cfg"] = self.cfg
         if self.use_ray:
-            options = dict(self._ray_actor_options)
-            options.update(actor_options or {})
             if "num_gpus" not in options:
                 options["num_gpus"] = 1 if str(device_id).startswith("cuda") else 0
             actor_cls = self._ray.remote(**options)(_RayRuntimeWorker)
@@ -795,7 +813,9 @@ class RuntimeManager:
         selected = self._select(instance_ids)
         if self.use_ray:
             refs = {instance_id: self._get(instance_id).snapshot.remote() for instance_id in selected}
-            return dict(zip(refs, self._ray.get(list(refs.values()))))
+            packets = self._ray.get(list(refs.values()))
+            return {iid: map_packet_values(packet, unpack_ray_value)
+                    for iid, packet in zip(refs, packets, strict=True)}
         return {instance_id: self._get(instance_id).snapshot() for instance_id in selected}
 
     def read_observations(
@@ -814,7 +834,8 @@ class RuntimeManager:
                 instance_id: self._get(instance_id).read_observations.remote(tuple(batch))
                 for instance_id, batch in requests.items()
             }
-            return dict(zip(refs, self._ray.get(list(refs.values()))))
+            batches = self._ray.get(list(refs.values()))
+            return {iid: unpack_ray_responses(batch) for iid, batch in zip(refs, batches, strict=True)}
         return {
             instance_id: self._get(instance_id).read_observations(tuple(batch))
             for instance_id, batch in requests.items()
@@ -863,8 +884,9 @@ class RuntimeManager:
             runtime = self._get(instance_id)
             frame = None
             try:
-                frame = (self._ray.get(runtime.observation_frame.remote())
-                         if self.use_ray else runtime.observation_frame())
+                # Wire revisions already use the synchronized physics step.
+                if not self.use_ray:
+                    frame = runtime.observation_frame()
             except (AttributeError, RuntimeError):
                 # Minimal runtime fakes may only expose WorldState.  The
                 # state revision remains a valid fallback for the manager.
@@ -984,6 +1006,11 @@ class RuntimeManager:
         from roboevolve.runtime import runtime as runtime_module
 
         state_type = runtime_module.WorldState
+        if state_type is None:
+            # Deserializing a Ray result loads the state module, but the
+            # driver does not start Kit or populate Runtime's native aliases.
+            import sys
+            state_type = getattr(sys.modules.get("roboevolve.scene.scene"), "WorldState", None)
         return state_type if isinstance(state_type, type) else None
 
 

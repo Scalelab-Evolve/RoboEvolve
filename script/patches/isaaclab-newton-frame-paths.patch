@@ -1,0 +1,35 @@
+--- a/source/isaaclab_newton/isaaclab_newton/sim/views/newton_site_frame_view.py
++++ b/source/isaaclab_newton/isaaclab_newton/sim/views/newton_site_frame_view.py
+@@ -291,13 +291,30 @@
+         shape_flags = None
+         specs: list[_SiteSpec] = []
+
++        # A concrete camera path per clone otherwise scans all bodies and
++        # collision shapes per camera row. Only index the requested labels.
++        literals = {path for path in self._prim_paths if re.escape(path) == path}
++        body_hits = literals.intersection(body_labels)
++        shape_hits = {}
++        if literals:
++            for index, label in enumerate(shape_labels):
++                if label in literals:
++                    shape_hits.setdefault(label, []).append(index)
++
+         for path_expr in self._prim_paths:
+-            if resolve_matching_names(path_expr, body_labels, raise_when_no_match=False)[1]:
++            if path_expr in literals:
++                is_body = path_expr in body_hits
++            else:
++                is_body = resolve_matching_names(path_expr, body_labels, raise_when_no_match=False)[1]
++            if is_body:
+                 raise ValueError(
+                     f"FrameView prim '{path_expr}' is a Newton physics body. "
+                     "FrameView should only be used for non-physics frames."
+                 )
+-            shape_indices, _ = resolve_matching_names(path_expr, shape_labels, raise_when_no_match=False)
++            if path_expr in literals:
++                shape_indices = shape_hits.get(path_expr, [])
++            else:
++                shape_indices, _ = resolve_matching_names(path_expr, shape_labels, raise_when_no_match=False)
+             if shape_indices:
+                 if shape_flags is None:
+                     shape_flags = model.shape_flags.numpy()

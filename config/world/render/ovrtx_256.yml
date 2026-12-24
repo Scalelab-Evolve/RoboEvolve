@@ -1,0 +1,9 @@
+# Kitchen A1 benchmark. Set scene.num_envs=256 and expose all four CUDA devices to the Runtime.
+defaults: [ovrtx.yml, _self_]
+camera_resolution: [240, 320]  # height, width in pixels
+resident_envs_per_worker: 64
+worker_gpus: [0, 1, 2, 3]
+cuda_ipc: true
+on_demand: true
+quality: false
+path_splitting: false

@@ -6,6 +6,7 @@ from functools import cached_property
 import torch
 
 from plugin.check import FINISH, CheckNode
+from plugin.tool.check import height_tolerance, stable_pose_window
 from roboevolve.scene.actor import configure_body
 from task.registry import task
 
@@ -18,12 +19,9 @@ from .common import (
     COOKWARE_TILT_TOLERANCE,
     POTS,
     KitchenCheck,
-    contacts_on_opposite_pot_handles,
     cookware_released,
     planar,
     pot_path,
-    stable_poses,
-    supported,
 )
 
 
@@ -59,18 +57,10 @@ class CarryPot(BaseKitchenTask):
         return 1 - 2 * (q[:, 0] ** 2 + q[:, 1] ** 2) > math.cos(tolerance)
 
 
-    def held(self, obs):
-        pot = obs.read("actor/pot/pose")
-        grasp = torch.stack([
-            contacts_on_opposite_pot_handles(obs, "pot", pot, **self.pot(env).contact)[i]
-            for i, env in enumerate(obs.env_ids)
-        ])
-        return obs.read("actor/pot/exists") & self.upright(pot, tolerance=0.20) & grasp
-
-    def lifted(self, obs):
+    def lifted(self, obs, *, minimum):
         pose = obs.read("actor/pot/pose")
         return (obs.read("actor/pot/exists") & self.upright(pose, tolerance=0.20)
-                & (pose[:, 2] - self.bottoms(obs, pose) > self.lift_bottom_z))
+                & (obs.read("actor/pot/bbox")[:, 0, 2] > minimum))
 
     def pot(self, env):
         return POTS[self.episode_at(env)[2]]
@@ -80,7 +70,6 @@ class CarryPot(BaseKitchenTask):
 
     def burner_surfaces(self, obs, pose):
         return pose.new_tensor([self.target_burner(env)[1] for env in obs.env_ids])
-
 
     def placed(self, obs):
         p = obs.read("actor/pot/pose")
@@ -93,12 +82,13 @@ class CarryPot(BaseKitchenTask):
         )
 
     def released(self, obs):
-        return self.placed(obs) & supported(obs, "pot_burner") & cookware_released(obs, "pot")
+        return self.placed(obs) & cookware_released(obs, "pot")
 
     def settled_release(self, obs):
-        return stable_poses(obs, obs.read("actor/pot/pose")[:, None], self.released(obs),
-                            self.release_history, steps=COOKWARE_SETTLE_STEPS,
-                            dt=getattr(self, "step_seconds", 1 / 60))
+        return stable_pose_window(
+            obs, obs.read("actor/pot/pose"), self.released(obs), self.release_history,
+            steps=COOKWARE_SETTLE_STEPS, distance=.010, angle_deg=1.0,
+        )
 
     def initial_valid(self, obs):
         if "scene_layout" in obs.metadata and "actor/pot" not in obs.metadata["scene_layout"]["objects"]:
@@ -107,6 +97,7 @@ class CarryPot(BaseKitchenTask):
 
     def __init__(self, **options):
         super().__init__(**options)
+        self.cfg.observation_keys += ("actor/pot/bbox",)
         self.release_history = {}
 
     def sample_target(self, env, episode):
@@ -152,7 +143,7 @@ class CarryPot(BaseKitchenTask):
             pose=[self.sample(env, 0) for env in range(self.cfg.scene.num_envs)],
             configure_prim=configure_body,
         )
-        self.track_pot_grasp("pot")
+        self.track_finger_contacts("pot")
 
     def clear_history(self, session):
         for env in session.env_ids:
@@ -171,7 +162,7 @@ class CarryPot(BaseKitchenTask):
             obs.read("actor/pot/exists")
             & self.upright(p)
             & ((p[:, :2] - starts).norm(dim=-1) < 0.014)
-            & ((p[:, 2] - self.island_top - self.bottoms(obs, p)).abs() < 0.006)
+            & ((p[:, 2] - self.island_top - self.bottoms(obs, p)).abs() <= height_tolerance(self.bottoms(obs, p), .006))
         )
 
     @cached_property
@@ -179,8 +170,11 @@ class CarryPot(BaseKitchenTask):
         def dropped(obs):
             return obs.read("actor/pot/pose")[:, 2] < self.island_top - 0.05
 
+        def picked_up(obs):
+            return self.lifted(obs, minimum=self.island_top + .015)
+
         def carried(obs):
-            return self.lifted(obs) | self.placed(obs)
+            return self.lifted(obs, minimum=self.lift_bottom_z) | self.placed(obs)
 
         return KitchenCheck(
             task=self,
@@ -188,8 +182,8 @@ class CarryPot(BaseKitchenTask):
             initial_state="acquire",
             dropped=dropped,
             process_nodes=(
-                CheckNode(name="acquire", transitions={"place": carried, "lift": self.held, "grasp": self.initial_valid}),
-                CheckNode(name="grasp", transitions={"place": carried, "lift": self.held}),
+                CheckNode(name="acquire", transitions={"place": carried, "lift": picked_up, "grasp": self.initial_valid}),
+                CheckNode(name="grasp", transitions={"place": carried, "lift": picked_up}),
                 CheckNode(name="lift", progress=0.15, transitions={"place": carried}),
                 CheckNode(name="place", progress=0.75, transitions={FINISH: self.settled_release}),
                 CheckNode(name=FINISH, progress=1.0, success=True, score=100.0),

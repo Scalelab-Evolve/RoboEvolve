@@ -171,7 +171,7 @@ class GraspTracker:
 
     def update(self, obs, sample: GraspSample, *, establish=False):
         """Start only on full contact. A partial touch cannot establish or finish a grasp."""
-        step = int(obs.metadata["physics_step"])
+        revision = obs.metadata.get("revision")
         full = _established(sample, "all", self.clearance, None)
         env_ids = tuple(obs.env_ids)
         if len(env_ids) != len(full) or len(set(env_ids)) != len(env_ids):
@@ -180,29 +180,34 @@ class GraspTracker:
         # Keep the state on the observation device, including for reordered subsets.
         relative = sample.relative.detach()
         opening = sample.aperture.detach() if sample.aperture is not None else torch.zeros_like(relative[:, 0])
-        now = torch.full_like(full, step, dtype=torch.long)
+        zero = torch.zeros_like(full, dtype=torch.long)
         if establish:
-            self._store(env_ids, full, now, relative, opening)
+            self._store(env_ids, full, zero, relative, opening, revision)
             return GraspStatus(full, full, torch.zeros_like(full))
 
-        empty = (full.new_tensor(False), now.new_tensor(step), relative.new_zeros(7), opening.new_zeros(()))
+        # Count partial-contact observations per hand, even with physics decimation.
+        empty = (full.new_tensor(False), zero.new_zeros(()), relative.new_zeros(7), opening.new_zeros(()), None)
         previous = [self._anchors.get(env, empty) for env in env_ids]
-        active, last, reference, aperture = (torch.stack(column) for column in zip(*previous))
-        active &= now >= last
+        active, age, reference, aperture = (torch.stack(column) for column in zip(*(row[:4] for row in previous)))
+        if revision is None:
+            age += 1
+        else:
+            active &= full.new_tensor([last is None or revision >= last for *_, last in previous])
+            age += age.new_tensor([revision != last for *_, last in previous])
         confirmed = active & full
         partial = sample.pads.any(-1) & ~sample.pads.all(-1)
         stable = (
-            (now - last <= self.grace_steps)
+            (age <= self.grace_steps)
             & ((relative[:, :3] - reference[:, :3]).norm(dim=-1) <= self.max_slip)
             & ((relative[:, 3:] * reference[:, 3:]).sum(-1).abs() >= self.min_dot)
             & (opening <= aperture + self.max_spread)
         )
         maintained = confirmed | (active & partial & sample.near & stable)
-        self._store(env_ids, maintained, torch.where(confirmed, now, last),
+        self._store(env_ids, maintained, torch.where(confirmed, zero, age),
                     torch.where(confirmed[:, None], relative, reference),
-                    torch.where(confirmed, opening, aperture))
+                    torch.where(confirmed, opening, aperture), revision)
         return GraspStatus(confirmed, maintained, active & ~maintained)
 
-    def _store(self, env_ids, active, last, reference, aperture):
-        for env, valid, step, pose, gap in zip(env_ids, active, last, reference, aperture, strict=True):
-            self._anchors[env] = (valid.clone(), step.clone(), pose.clone(), gap.clone())
+    def _store(self, env_ids, active, age, reference, aperture, revision):
+        for env, valid, count, pose, gap in zip(env_ids, active, age, reference, aperture, strict=True):
+            self._anchors[env] = (valid.clone(), count.clone(), pose.clone(), gap.clone(), revision)

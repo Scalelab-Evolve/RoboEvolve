@@ -24,6 +24,14 @@ class PlannerBatchAdapter:
         if (not isinstance(qpos, torch.Tensor) or qpos.ndim != 2
                 or qpos.shape[0] != len(envs) or not torch.is_floating_point(qpos)):
             raise ValueError('Planner qpos requires a floating Tensor [rows,joints] aligned with envs')
+        if 'target_joints' in args:
+            target = args['target_joints']
+            if any(k in args for k in ('target_pose', 'target_frame', 'target_path', 'start_pose')):
+                raise ValueError('Cannot combine joint and pose targets')
+            if (not isinstance(target, torch.Tensor) or target.ndim != 2 or target.shape[0] != len(envs)
+                    or target.dtype != qpos.dtype or target.device != qpos.device):
+                raise ValueError('Planner target_joints must align with qpos rows/dtype/device')
+            return envs, qpos, tuple(target), ('target_joints', target.shape[1])
         target = args['target_pose'] if 'start_pose' in args else args['target_frame']
         if isinstance(target, Pose):
             target = target[:]
@@ -60,7 +68,7 @@ class PlannerBatchAdapter:
         args = request.arguments
         _, qpos, _, targets = self._rows(request)
         options = {k: v for k, v in args.items()
-                   if k not in ('qpos', 'target_frame', 'start_pose', 'target_pose', 'envs', 'env_ids', 'target_path')}
+                   if k not in ('qpos', 'target_frame', 'target_joints', 'start_pose', 'target_pose', 'envs', 'env_ids', 'target_path')}
         try:
             options = json.dumps(options, sort_keys=True)
         except (TypeError, ValueError):
@@ -83,8 +91,13 @@ class PlannerBatchAdapter:
             targets.extend(row_targets)
         navigation = 'start_pose' in first.arguments
         args = {**first.arguments, ('start_pose' if navigation else 'qpos'): torch.cat(rows, dim=0),
-                ('target_pose' if navigation else 'target_frame'): torch.cat([t[:] if isinstance(t, Pose) else t.reshape(1,7) for t in targets],0) if navigation else tuple(targets),
                 'envs': tuple(envs), 'env_ids': tuple(dict.fromkeys(selected))}
+        if 'target_joints' in first.arguments:
+            args['target_joints'] = torch.stack(targets)
+        elif navigation:
+            args['target_pose'] = torch.cat([t[:] if isinstance(t, Pose) else t.reshape(1, 7) for t in targets])
+        else:
+            args['target_frame'] = tuple(targets)
         if first.arguments.get('target_path') is not None:
             path = first.arguments['target_path']
             args['target_path'] = ({name: torch.cat([r.arguments['target_path'][name] for r in requests], dim=0)

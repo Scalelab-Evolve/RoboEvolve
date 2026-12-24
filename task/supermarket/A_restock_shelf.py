@@ -5,12 +5,17 @@ from functools import cached_property
 import torch
 
 from plugin.check import FINISH, Check
-from plugin.tool.check import contact_mask
+from plugin.tool.check import contact_mask, stable_pose_window
 from task.registry import task
 from .common import (
-    BaseSupermarketTask, DEPTHS, LANES, SHELF_ROBOT_POSE, ShelfEpisode, ShelfObservations,
-    TRAIN_HEIGHTS, add_shelf_stock, configure_shelf, declare_shelf_contacts, grid_cells,
-    milestone, rice, shelf_reachable, stock_grid, upright_goods,
+    TRAIN_HEIGHTS, DEPTHS,
+    LANES,
+    ShelfEpisode,
+    BaseSupermarketTask, SHELF_ROBOT_POSE, ShelfObservations, shelf_reachable,
+    configure_shelf, declare_shelf_contacts, add_shelf_stock,
+    grid_cells, milestone,
+    rice,
+    stock_grid, upright_goods,
 )
 
 
@@ -26,8 +31,8 @@ class A_RestockShelf(BaseSupermarketTask):
     robot_pose = SHELF_ROBOT_POSE
     base_jitter = (.045, .25)
     heights = TRAIN_HEIGHTS
-    home_tolerance = {}
-    grasp_names = contact_actors = ("back_rice",)
+    home_tolerance = {"vertical": .009}
+    pickup_actors = contact_actors = ("back_rice",)
     products = {
         name: rice()
         for name in ("back_rice", *(f"stock_{i}" for i in range(18)))
@@ -79,23 +84,14 @@ class A_RestockShelf(BaseSupermarketTask):
         touching = contact_mask(obs.read("sensor/back_rice_pads/contact_pos_w")).any(-1)
         return pose, placed & ~touching
 
-    def final_check(self, obs):
-        """Count consecutive physical samples only during the final wait."""
-        poses, released = self.destination_state(obs)
-        step = obs.metadata["physics_step"]
-        stable = []
-        for env, pose, valid in zip(obs.env_ids, poses, released):
-            if not valid:
-                self.settling.pop(env, None)
-                stable.append(False)
-                continue
-            start, previous, anchor = self.settling.get(env, (step, step, None))
-            if (anchor is None or not previous <= step <= previous + 1
-                    or not self.shelf.at_pose(pose, anchor, planar=.003, vertical=.003, alignment=.999)):
-                start, anchor = step, pose.clone()
-            self.settling[env] = start, step, anchor
-            stable.append(step - start + 1 >= 20)
+    def delivered(self, obs):
+        return self.destination_state(obs)[1]
 
+    def final_check(self, obs):
+        """Require 20 consecutive control observations during the final wait."""
+        poses, released = self.destination_state(obs)
+
+        stable = stable_pose_window(obs, poses, released, self.settling, by_world=False)
         if not any(stable):
             return torch.zeros_like(released, dtype=torch.long)
         neighbors = tuple(name for name in self.products if name != "back_rice")
@@ -110,10 +106,10 @@ class A_RestockShelf(BaseSupermarketTask):
             final_check_score=32, final_check=self.final_check,
             process_nodes=(
                 milestone("setup", 0, "Awaiting the seeded shelf arrangement.",
-                          transitions={"pick": self.shelf.start}),
-                milestone("pick", 0, "Grasp the requested product in its original cell.",
-                          transition=self.shelf.pick_transition, targets=("pick", "carry")),
+                          transitions={FINISH: self.delivered, "pick": self.shelf.start}),
+                milestone("pick", 0, "Lift the requested product from its original cell.",
+                          transitions={FINISH: self.delivered, "carry": self.shelf.lifted}),
                 milestone("carry", 28, "Release the product in the target cell.",
-                          transitions={FINISH: lambda obs: self.destination_state(obs)[1]}),
+                          transitions={FINISH: self.delivered}),
             ),
         )

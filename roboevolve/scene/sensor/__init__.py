@@ -1,5 +1,6 @@
 """Sensor signatures and world-local declarations."""
 
+from roboevolve.scene.sensor.chunk import ChunkCameraSchedule
 from roboevolve.scene.sensor.sensor_manager import SensorManager, SensorManagerCfg
 from roboevolve.scene.sensor.sensors import CameraMix3DGS, CameraMix3DGSCfg, RendererCfg
 from roboevolve.scene.sensor.sensors.barcode_scanner import (
@@ -21,6 +22,7 @@ from roboevolve.scene.sensor.sensors.laboratory import (
 )
 
 __all__ = [
+    "ChunkCameraSchedule",
     "PipetteSensor",
     "PipetteSensorCfg",
     "TubeContactSensor",

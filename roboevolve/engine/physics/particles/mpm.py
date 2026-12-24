@@ -61,11 +61,12 @@ class MeshSource:
         stage = Usd.Stage.Open(str(self.path))
         transforms = UsdGeom.XformCache()
         meshes, seen = [], set()
-        for prim in stage.Traverse():
+        from roboevolve.utils.usd_structure import schema_prims
+        for prim in schema_prims(stage.GetPseudoRoot(), UsdPhysics.CollisionAPI):
             name = prim.GetName()
             if self.names and name not in self.names:
                 continue
-            if not prim.IsA(UsdGeom.Mesh) or not prim.HasAPI(UsdPhysics.CollisionAPI):
+            if not prim.IsA(UsdGeom.Mesh):
                 continue
             if not UsdPhysics.CollisionAPI(prim).GetCollisionEnabledAttr().Get():
                 continue
@@ -557,7 +558,7 @@ class ImplicitMPM:
 
 
 class LocalParticleBatch:
-    """Keep each replica's solver in its own local coordinate frame."""
+    """Keep replicas in local coordinates, with one grouped GPU step for PBF."""
 
     def __init__(self, origins, poses, vessel_meshes, fixed_meshes, fills, *, density, viscosity, fill_counts,
                  isolate_fills=False, linear_contact_fills=(), packing_fraction=None, project_contacts=False,
@@ -600,6 +601,9 @@ class LocalParticleBatch:
         self.origins = origins
         self.systems = [system for group in self.groups for system in group]
         first = self.systems[0]
+        if solver == "warp_pbf" and len(self.systems) > 1:
+            from .pbf import GroupedPBF
+            self._grouped = GroupedPBF(self.systems, poses, len(separated))
         self.particle_water = True
         self.spacing = first.spacing
         self.particle_count = sum(len(points) for points in fills.values())
@@ -638,6 +642,8 @@ class LocalParticleBatch:
         return torch.cat([self.sources[env][name].initial_fill_counts(name) for env in ids])
 
     def step(self, dt):
+        if getattr(self, "_grouped", None) is not None and self._grouped.step(dt):
+            return
         for system in self.systems:
             system.step(dt)
 
@@ -659,5 +665,6 @@ class LocalParticleBatch:
         return dict(zip(self.geometry_ids, positions, strict=True))
 
     def close(self):
+        self._grouped = None
         for system in self.systems:
             system.close()

@@ -183,6 +183,25 @@ class ObservationManager(WorldRegistry):
         return dict(self._read_keys(names, world_ids=world_ids, env_ids=env_ids,
                                     observation=observation, target_device=target_device))
 
+    def submit_camera_shards(self, keys, *, world_ids=None, env_ids=None):
+        """Submit a fresh capture on the owner thread of one local World."""
+        selection = self._selection(world_ids, env_ids)
+        if len(selection.world_ids) != 1 or selection.world_ids[0] in self._endpoints:
+            raise ValueError("Camera shards require exactly one local World")
+        (world_id, rows), = selection
+        if not rows or not keys:
+            raise ValueError("Camera shards require nonempty rows and fields")
+        sensors = self.get_world(world_id).world.sensor_manager
+        fields = {}
+        for key in keys:
+            parts = key.split("/")
+            source = self._find_source(world_id, key)
+            if (len(parts) != 3 or parts[0] != "sensor" or source is None or source[0] is not sensors
+                    or source[1]["estimated"]):
+                raise ValueError(f"Expected native sensor/<camera>/<channel>, got {key!r}")
+            fields[key] = tuple(parts[1:])
+        return sensors.submit_camera_shards(fields, env_ids=rows)
+
     def provenance(self, key: str, world_ids: Any = None, env_ids: Any = None) -> list[dict[str, Any]]:
         selection = self._selection(world_ids, env_ids)
         responses = self._dispatch_requests((key,), selection)
@@ -201,6 +220,19 @@ class ObservationManager(WorldRegistry):
                    observation: Observation | None = None, target_device: Any = None) -> dict[str, Any]:
         selection = self._selection(world_ids, env_ids, observation._world_ids if observation is not None else None)
         target = self.target_device if target_device is None else torch.device(target_device)
+        if target is None:
+            # Gather multiple local Worlds on the first selected CUDA device.
+            # Keep source storage for CPU-only and unbound observations.
+            for world_id in selection.world_ids:
+                device = getattr(self.get_world(world_id).world, "device_id", None)
+                if device is not None and torch.device(device).type == "cuda":
+                    target = torch.device(device)
+                    break
+            if target is None:
+                for world_id in selection.world_ids:
+                    target = getattr(self._endpoints.get(world_id), "default_device", None)
+                    if target is not None:
+                        break
         responses = self._dispatch_requests(keys, selection, target_device=target)
         result: dict[str, Any] = {}
         for key in keys:
@@ -339,7 +371,7 @@ class ObservationManager(WorldRegistry):
             revision if revision is not None and revision >= 0 else None,
         )
 
-    def _prepare_world_keys(self, world_id: str, keys: tuple[str, ...]) -> None:
+    def _prepare_world_keys(self, world_id: str, keys: tuple[str, ...], env_ids) -> None:
         """Let owner-local sources coalesce explicitly requested observations."""
         self._refresh_revision(world_id)
         groups = {}
@@ -350,12 +382,16 @@ class ObservationManager(WorldRegistry):
             source, info = found
             prefix = info.get('prefix', '')
             local = key[len(prefix)+1:] if prefix and key.startswith(prefix+'/') else key
-            groups.setdefault(id(source), (source.prepare_observations, []))[1].append(local)
-        for prepare, names in groups.values():
-            prepare(tuple(names))
+            groups.setdefault(id(source), (source, []))[1].append(local)
+        for source, names in groups.values():
+            prepare_rows = getattr(type(source), "prepare_observation_rows", None)
+            if prepare_rows is not None:
+                source.prepare_observation_rows(tuple(names), env_ids=env_ids)
+            else:
+                source.prepare_observations(tuple(names))
 
     def _read_world_batch(self, world_id: str, keys: tuple[str, ...], env_ids: tuple[int, ...]) -> dict[str, ObservationResponse]:
-        self._prepare_world_keys(world_id, keys)
+        self._prepare_world_keys(world_id, keys, env_ids)
         revision = self._transport_revision(world_id)
         result: dict[str, ObservationResponse] = {}
         for key in keys:
@@ -372,13 +408,12 @@ class ObservationManager(WorldRegistry):
         by_world = {}
         for request in requests:
             self.get_world(request.world_id)
-            if request.world_id not in by_world:
-                self._refresh_revision(request.world_id)
+            self._refresh_revision(request.world_id)
             if request.revision is not None and self._transport_revision(request.world_id) != request.revision:
                 raise RuntimeError(f"Observation revision changed for world {request.world_id!r}")
-            by_world.setdefault(request.world_id, []).append(request.key)
-        for world_id, keys in by_world.items():
-            self._prepare_world_keys(world_id, tuple(keys))
+            by_world.setdefault((request.world_id, tuple(request.env_ids)), []).append(request.key)
+        for (world_id, env_ids), keys in by_world.items():
+            self._prepare_world_keys(world_id, tuple(keys), env_ids)
         responses: list[ObservationResponse] = []
         for request in requests:
             self.get_world(request.world_id)

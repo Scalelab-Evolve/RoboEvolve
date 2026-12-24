@@ -35,13 +35,12 @@ def align_fixed_world_anchors(stage, roots):
     so importing each clone separately would pin every robot to the source env.
     Internal body-to-body joints keep their authored local frames.
     """
-    from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+    from pxr import Gf, Sdf, UsdGeom, UsdPhysics
+    from roboevolve.utils.usd_structure import schema_prims
 
     cache = UsdGeom.XformCache()
     for root in roots:
-        for prim in Usd.PrimRange(stage.GetPrimAtPath(root)):
-            if not prim.IsA(UsdPhysics.FixedJoint):
-                continue
+        for prim in schema_prims(stage.GetPrimAtPath(root), UsdPhysics.FixedJoint):
             joint = UsdPhysics.FixedJoint(prim)
             if joint.GetBody0Rel().GetTargets() or joint.GetJointEnabledAttr().Get() is False:
                 continue

@@ -1,16 +1,16 @@
 """Open the original south freezer with the mobile ALOHA and extract a named drink."""
 from functools import cached_property
-from math import cos, pi, sin
+from math import cos, pi, radians, sin
 
-import torch
 
 from plugin.check import FINISH, Check
 from task.registry import task
 
 from .common import (
-    BOLT_FROG, BREWSKI, BaseSupermarketTask, DRINKS, FreezerEpisode, FreezerObservations,
-    LEVEL_Z, PAD_PATHS, add_bottles, configure_freezer, declare_bottle_contacts,
-    freezer_door_options, milestone, mixed_drink_layout, mixed_drink_stock,
+    BOLT_FROG, BREWSKI, mixed_drink_layout, mixed_drink_stock,
+    DRINKS, LEVEL_Z, BaseSupermarketTask, FreezerEpisode,
+    FreezerObservations, configure_freezer, declare_bottle_contacts, freezer_door_options, add_bottles,
+    PAD_PATHS, milestone,
 )
 
 
@@ -28,12 +28,8 @@ class C_OpenFreezerGetDrink(BaseSupermarketTask):
     level_heights = LEVEL_Z
     shelves = (0, 1, 2)
     requested_drinks = (*DRINKS[:2], BREWSKI, BOLT_FROG)
-    contact_actors = tuple(drink.sku for drink in requested_drinks)
+    pickup_actors = contact_actors = tuple(drink.bottle_name for drink in requested_drinks)
 
-    hinge_xy = (1.124851, -13.089739)
-    edge_xy = (1.980351, -13.018739)
-    original_grip_xy = (1.96464793, -12.981185195)
-    original_grip_z = (1.15686072, 1.38459548)
     base_jitter = (.14, .65)
     robot_pose = (1.62, -11.55, .025, 0., 0., -sin(pi/4), cos(pi/4))
 
@@ -88,43 +84,15 @@ class C_OpenFreezerGetDrink(BaseSupermarketTask):
     def instruction(self, env_id):
         label = self.bottles[self.episodes[env_id].target].label
         return (
-            f"Open the freezer door by its grip, then take out the {label} and hold it steady, "
+            f"Fully open the freezer door by its grip, then take out the {label} and hold it steady, "
             "fully clear of the cabinet. Keep the other drinks upright and on their shelves."
         )
-
-    @classmethod
-    def contact_coordinates(cls, angle, points, origins):
-        if origins is not None:
-            points = points - origins[:, None, None]
-        along = torch.stack((angle.cos(), angle.sin()), dim=-1)
-        outward = torch.stack((-angle.sin(), angle.cos()), dim=-1)
-        hinge = points.new_tensor(cls.hinge_xy)
-        center_depth = cls.edge_xy[1] - cls.hinge_xy[1]
-        delta = points[..., :2] - hinge
-        radial = (delta * along[:, None, None]).sum(-1)
-        depth = (delta * outward[:, None, None]).sum(-1) - center_depth
-        return radial, depth, points[..., 2], outward
-
-    @classmethod
-    def handle_region(cls, radial, depth, z):
-        rail_depth = depth + cls.edge_xy[1] - cls.original_grip_xy[1]
-        rail_radius = cls.original_grip_xy[0] - cls.hinge_xy[0]
-        rail = ((radial - rail_radius).abs() < 0.022) & (rail_depth > -0.018) & (rail_depth < 0.014)
-        return rail & (z > cls.original_grip_z[0]) & (z < cls.original_grip_z[1]), rail_depth
-
-    def touched_handle(self, obs):
-        angle = obs.read("actor/freezer_south/qpos")[:, 0]
-        points = obs.read("sensor/door_fingers/contact_pos_w")
-        origins = obs.read("scene/env_origin/world")
-        radial, depth, height, _ = self.contact_coordinates(angle, points, origins)
-        in_handle, _ = self.handle_region(radial, depth, height)
-        return in_handle.flatten(1).any(-1)
 
 
     def extract_route(self, obs):
         pose = self.freezer.target_pose(obs)
         return [FINISH if grip and clear else "extract" if grip else "grasp"
-                for grip, clear in zip(self.freezer.target_held(obs, pose), self.freezer.target_clear(obs, pose))]
+                for grip, clear in zip(self.freezer.carried(obs, pose), self.freezer.target_clear(obs, pose))]
 
 
     @cached_property
@@ -133,12 +101,13 @@ class C_OpenFreezerGetDrink(BaseSupermarketTask):
             name=self.task_name, process_check_score=80, initial_state="open",
             final_check_score=20, final_check=self.protected_bottles_upright,
             process_nodes=(
-                milestone("open", 0, "Make contact with the built-in door grip.",
-                          transitions={"door_contact": self.touched_handle}),
-                milestone("door_contact", 8, "Open the freezer door past 72 degrees.",
+                milestone("open", 0, "Start opening the freezer door.",
+                          transitions={"grasp": self.freezer.door_open,
+                                       "opening": lambda obs: obs.read("actor/freezer_south/qpos")[:, 0] > radians(5)}),
+                milestone("opening", 8, "Open the freezer door past 72 degrees.",
                           transitions={"grasp": self.freezer.door_open}),
                 milestone("grasp", 28, "Locate and grasp the requested drink.",
-                          transitions={"extract": lambda obs: self.freezer.target_held(obs, self.freezer.target_pose(obs))}),
+                          transitions={FINISH: self.freezer.taken, "extract": self.freezer.lifted}),
                 milestone("extract", 52, "Keep the requested drink held until fully outside.",
                           transition=self.extract_route, targets=("grasp", "extract", FINISH)),
             ),

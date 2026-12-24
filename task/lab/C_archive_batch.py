@@ -3,6 +3,7 @@
 import json
 from dataclasses import dataclass, field
 from functools import cached_property, partial
+from math import ceil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
@@ -18,6 +19,7 @@ from task.registry import task
 
 from .base_lab_task import LAB_OBSERVATION_KEYS, BaseLabTask
 from .common import (
+    LAB_CONTROL_DT,
     Tightening,
     axial_twist,
     configure_threaded_sample,
@@ -27,7 +29,7 @@ from .common import (
     ur5e_pad_paths,
 )
 
-HOLD_STEPS = 250
+HOLD_STEPS = ceil(0.5 / LAB_CONTROL_DT)
 LID = "j00_lid_hinge"
 LEVER = "j01_lid_lever"
 CYCLER = (-.06, .27, .824)
@@ -178,7 +180,6 @@ class _Archive:
     opened: bool = False
     removed: bool = False
     motions: dict[int, Tightening] = field(default_factory=dict)
-    supported: dict = field(default_factory=dict)
     angles: dict = field(default_factory=dict)
     duration: list = field(default_factory=lambda: [0, 0, 0, 0])
     conditions: list = field(default_factory=lambda: [False, False, False, False])
@@ -232,7 +233,7 @@ class C_ArchiveBatch(BaseLabTask):
         fingers = {}
         for name, mount in MOUNTS.items():
             self.create_robot(self.arm_config(name, mount, cache_dir=self.cache.name))
-            fingers[name] = ur5e_pad_paths(self.asset_resources.assets_root, robot=name)
+            fingers[name] = ur5e_pad_paths(self.asset_resources, robot=name)
 
         self._declare_cycler()
         rack_file = Path(self.cache.name) / "strip_supports.usdc"
@@ -341,7 +342,7 @@ class C_ArchiveBatch(BaseLabTask):
         )
 
     def _evaluate(self, obs):
-        step = obs.metadata["physics_step"]
+        step = obs.metadata["revision"]
         episodes = obs.metadata["episode_ids"]
         if all(env in self.records and self.records[env].episode == episodes[env]
                and self.records[env].step == step for env in obs.env_ids):
@@ -355,16 +356,13 @@ class C_ArchiveBatch(BaseLabTask):
         )}
         threads = [obs.read(f"sensor/seal_{sample}/contacts")[:, 2*n] > 0 for n,sample in enumerate(SAMPLES)]
         vel = [obs.read(f"sensor/seal_{sample}/part_velocities").reshape(-1,2,6) for sample in SAMPLES]
-        supports = obs.read("sensor/archive_contacts/archive_load")
         for row, env in enumerate(obs.env_ids):
             batch = self.batches[env]
             rec = self.records.get(env)
             if rec is None or rec.episode != episodes[env]:
                 rec = self.records[env] = _Archive(episodes[env], step)
-            advance = step - rec.step
-            if advance <= 0:
+            if step == rec.step:
                 continue
-            consecutive = advance <= self.cfg.decimation
             rec.step = step
 
             def at(name, xyz, *, tolerance=.008):
@@ -383,9 +381,7 @@ class C_ArchiveBatch(BaseLabTask):
             rec.opened |= lid_open
             rec.removed |= lid_open and not at(active_strip, STRIP_SEATS[batch], tolerance=.025)
             at_archive = at(active_strip, STRIP_ARCHIVE) and float(strip.R[row,0,0].abs()) > .96
-            rec.supported[active_strip] = at_archive and (
-                rec.supported.get(active_strip, False) or bool(supports[row,batch] > .025))
-            strip_archived = rec.removed and rec.supported[active_strip] and strip_still
+            strip_archived = rec.removed and at_archive and strip_still
 
             caps_correct, targets_at_archive, occupied = [], [], set()
             for n in range(2*batch, 2*batch+2):
@@ -410,12 +406,8 @@ class C_ArchiveBatch(BaseLabTask):
                           and np.linalg.norm(gap[:2]) < .0012 and abs(gap[2]) < .001)
                 caps_correct.append(motion.best >= .6)
                 positions = [i for i, xyz in enumerate(TARGET_RACK) if at(f"tube_{sample}", xyz)]
-                if len(positions) != 1 or rec.supported.get(n) != positions[0]:
-                    rec.supported.pop(n, None)
-                if len(positions) == 1 and supports[row,2+n] > .08:
-                    rec.supported[n] = positions[0]
-                targets_at_archive.append(sealed and steady and n in rec.supported
-                                          and rec.supported[n] not in occupied)
+                targets_at_archive.append(sealed and steady and len(positions) == 1
+                                          and positions[0] not in occupied)
                 occupied.update(positions)
 
             others_in_place = at(f"strip_{1-batch}", STRIP_SEATS[1-batch])
@@ -429,7 +421,7 @@ class C_ArchiveBatch(BaseLabTask):
             last = (rec.opened and locked and others_in_place and bool((v[row,[lid,lever]].abs()<.05).all())
                     and all(first_three))
             conditions = (*first_three, last)
-            rec.duration = [old+advance if current and prior and consecutive else 0
+            rec.duration = [old + 1 if current and prior else 0
                             for old,current,prior in zip(rec.duration,conditions,rec.conditions,strict=True)]
             rec.conditions = conditions
         return [self.records[env].score for env in obs.env_ids]

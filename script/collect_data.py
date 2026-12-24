@@ -294,7 +294,6 @@ def prepare_session(manager, instance_id, task_name, cfg, *, task_options=None,
         from roboevolve.utils.config import config_values
         from task.base_task import TaskCfg
         overrides = config_values(task_cfg)
-        overrides.pop("policy_available_keys", None)
         # Concrete tasks retain their tool/observation defaults unless the
         # startup declaration overrides the base TaskCfg defaults.
         defaults = config_values(TaskCfg())

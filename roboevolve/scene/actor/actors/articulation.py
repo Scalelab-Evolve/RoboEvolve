@@ -13,6 +13,8 @@ from roboevolve.scene.actor.actors.base_actor import BaseActor, BaseActorCfg
 from roboevolve.utils import indexing
 from roboevolve.utils.pose import Pose
 
+from .bounds import transform_bounds, usd_bounds
+
 
 def forward_kinematics(description, root_poses, qpos):
     """Return link matrices [env, 4, 4] without modifying simulator state.
@@ -68,11 +70,14 @@ def forward_kinematics(description, root_poses, qpos):
 
 def read_usd_kinematics(root):
     """Read the composed USD tree once, including internal scale and fixed links."""
-    from pxr import Usd, UsdGeom, UsdPhysics
+    from pxr import UsdGeom, UsdPhysics
+    from roboevolve.utils.usd_structure import schema_prims
 
     cache = UsdGeom.XformCache()
-    bodies = {prim.GetName(): prim for prim in Usd.PrimRange(root) if prim.HasAPI(UsdPhysics.RigidBodyAPI)}
-    if len(bodies) != sum(prim.HasAPI(UsdPhysics.RigidBodyAPI) for prim in Usd.PrimRange(root)):
+    nodes = list(schema_prims(root, (UsdPhysics.RigidBodyAPI, UsdPhysics.Joint)))
+    links = [prim for prim in nodes if prim.HasAPI(UsdPhysics.RigidBodyAPI)]
+    bodies = {prim.GetName(): prim for prim in links}
+    if len(bodies) != len(links):
         raise ValueError("Articulation link names must be unique")
     scales = {}
     for name, prim in bodies.items():
@@ -83,7 +88,7 @@ def read_usd_kinematics(root):
         scales[name] = float(scale[0])
     joints = []
     kinds = {"PhysicsFixedJoint": "fixed", "PhysicsRevoluteJoint": "revolute", "PhysicsPrismaticJoint": "prismatic"}
-    for prim in Usd.PrimRange(root):
+    for prim in nodes:
         if not prim.IsA(UsdPhysics.Joint):
             continue
         if prim.GetAttribute("physics:jointEnabled").Get() is False:
@@ -122,12 +127,12 @@ POINT_ALIASES = {"contact": "contact_points", "target": "target_points",
 def configure_articulation_prim(prim, stage=None, *, mass=None, callback=None):
     """Author per-link mass on the prototype before native views are created."""
     if mass is not None:
-        from pxr import Usd, UsdPhysics
+        from pxr import UsdPhysics
+        from roboevolve.utils.usd_structure import schema_prims
         if not math.isfinite(mass) or mass <= 0:
             raise ValueError("Articulation link mass must be positive and finite")
-        for body in Usd.PrimRange(prim):
-            if body.HasAPI(UsdPhysics.RigidBodyAPI):
-                UsdPhysics.MassAPI.Apply(body).CreateMassAttr(float(mass))
+        for body in schema_prims(prim, UsdPhysics.RigidBodyAPI):
+            UsdPhysics.MassAPI.Apply(body).CreateMassAttr(float(mass))
     if callback is not None:
         callback(prim, stage)
 
@@ -216,6 +221,7 @@ class ArticulationActor(BaseActor):
             # scales or actor-to-root transforms. No per-resource Actor wrappers.
             self._descriptions = {}
             self._scales_by_env = {}
+            self._link_bounds = None
             self._actor_to_root = torch.eye(4, device=self.device).repeat(self.num_envs, 1, 1)
             for env in self.present_env_ids:
                 kinematics, scales, bodies = read_usd_kinematics(self.get_prim(env))
@@ -293,6 +299,33 @@ class ArticulationActor(BaseActor):
     def _write_poses(self, poses, ids):
         root = Pose.from_matrix(Pose(poses).to_transformation_matrix() @ self._actor_to_root[list(ids)].to(poses))[:]
         self.native.write_root_pose_to_sim_index(root_pose=root, env_ids=self._native_ids(ids))
+
+    @property
+    def bbox(self):
+        return self.get_bbox(frame="env")
+
+    def get_bbox(self, env_ids=None, *, frame="env"):
+        """Union live link AABBs, ignoring links with no geometry."""
+        ids = self._ids(env_ids)
+        if frame not in ("env", "world"):
+            raise ValueError("Bounds frame must be world or env")
+        links = self._field("body_link_pose_w", ids)
+        if self._link_bounds is None:
+            local = torch.full((self.num_envs, len(self.link_names), 2, 3), float("nan"))
+            for env in self.present_env_ids:
+                scale = torch.tensor([self._scales_by_env[env][name] for name in self.link_names])
+                local[env] = usd_bounds(self.get_prim(env), self.link_names) * scale[:, None, None]
+            self._link_bounds = local.to(links)
+        boxes = self._link_bounds[list(ids)]
+        valid = boxes[..., 0, 0].isfinite()
+        bounds = transform_bounds(boxes.flatten(0, 1), Pose(links.flatten(0, 1))).reshape_as(boxes)
+        low, high = bounds.unbind(2)
+        low = low.masked_fill(~valid[..., None], float("inf")).amin(1)
+        high = high.masked_fill(~valid[..., None], -float("inf")).amax(1)
+        result = torch.stack((low, high), dim=1)
+        if frame == "env":
+            result -= self._origins[list(ids), None].to(result)
+        return result.masked_fill(~valid.any(1)[:, None, None], float("nan"))
 
     def get_link_poses(self, link_name, env_ids=None, *, frame="world"):
         ids = self._ids(env_ids)

@@ -107,7 +107,7 @@ class PinkBackend:
             "attempt_limit": attempts,
             "planning_stage": "ik_only" if ik else ("pink_waypoints" if path else "pink_pose"),
         }
-        goals = self.targets(request.targets(self.tool_frames))
+        goals = self.targets(request.targets(self.tool_frames)) if request.target_joints is None else None
         rng = np.random.default_rng(self.options.get("seed", 0))
         if ik:
             candidates = self.solutions(start, goals, (0.005, 0.035), start, attempts, rng)

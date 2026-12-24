@@ -29,9 +29,8 @@ class FluidContainer:
         cache = UsdGeom.XformCache()
         inverse = cache.GetLocalToWorldTransform(stage.GetDefaultPrim()).GetInverse()
         vertices, faces = [], []
-        for prim in Usd.PrimRange(root):
-            if not prim.IsA(UsdGeom.Mesh):
-                continue
+        from roboevolve.utils.usd_structure import schema_prims
+        for prim in schema_prims(root, UsdGeom.Mesh):
             mesh = UsdGeom.Mesh(prim)
             matrix = np.asarray(cache.GetLocalToWorldTransform(prim)*inverse)
             points = np.asarray(mesh.GetPointsAttr().Get(), dtype=np.float64)

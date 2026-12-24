@@ -8,6 +8,8 @@ import torch
 from roboevolve.scene.actor.actors.base_actor import BaseActor, BaseActorCfg
 from roboevolve.utils.indexing import as_tensor
 
+from .bounds import transform_bounds, usd_bounds
+
 
 def configure_body(prim, stage, *, fixed=False, drives=False):
     """Configure support bodies, optional joint drives and contact reporting.
@@ -15,11 +17,13 @@ def configure_body(prim, stage, *, fixed=False, drives=False):
     Pass this as a configure_prim callback. It authors the supplied scene stage,
     never the source asset file, and preserves existing drive parameters.
     """
-    from pxr import Usd, UsdPhysics
+    from pxr import UsdPhysics
+    from roboevolve.utils.usd_structure import schema_prims
     from isaaclab.sim import activate_contact_sensors
 
     has_rigid_body = False
-    for body in Usd.PrimRange(prim):
+    schemas = (UsdPhysics.RigidBodyAPI, UsdPhysics.Joint) if drives else UsdPhysics.RigidBodyAPI
+    for body in schema_prims(prim, schemas):
         if drives and body.IsA(UsdPhysics.RevoluteJoint):
             UsdPhysics.DriveAPI.Apply(body, "angular")
         elif drives and body.IsA(UsdPhysics.PrismaticJoint):
@@ -90,6 +94,35 @@ class RigidBody(BaseActor):
 
     def __init__(self, cfg: RigidBodyCfg, *, prim_paths=None, env_origins=None, native=None, layout_manager=None) -> None:
         super().__init__(cfg, prim_paths=prim_paths, env_origins=env_origins, native=native, layout_manager=layout_manager)
+
+        self._layout_manager = layout_manager
+        self._local_bounds = None
+
+    @property
+    def bbox(self):
+        return self.get_bbox(frame="env")
+
+    def get_bbox(self, env_ids=None, *, frame="env"):
+        """Live metric AABB [env, min/max, xyz] in env or world coordinates."""
+        ids = self._ids(env_ids)
+        pose = self.get_poses(ids, frame=frame)
+        if self._local_bounds is None:
+            cfg = self.cfg
+            if cfg.resource_paths:
+                entries = (self._layout_manager.load_actor(cfg.resource_type, path) for path in cfg.resource_paths)
+                local = self._layout_manager.get_bboxes(entry.resource for entry in entries)
+            elif cfg.metadata.get("layout_bbox") is not None:
+                local = torch.as_tensor(cfg.metadata["layout_bbox"]).expand(self.num_envs, 2, 3)
+            else:
+                local = torch.full((self.num_envs, 2, 3), float("nan"))
+                for env in self.present_env_ids:
+                    local[env] = usd_bounds(self.get_prim(env))[0]
+            self._local_bounds = (local * self.scale).to(pose.p)
+        bounds = transform_bounds(self._local_bounds[list(ids)], pose)
+        missing = [i for i, env in enumerate(ids) if env not in self.present_env_ids]
+        if missing:
+            bounds[missing] = float("nan")
+        return bounds
 
     def initialize(self, prim_paths=None) -> "RigidBody":
         super().initialize(prim_paths)

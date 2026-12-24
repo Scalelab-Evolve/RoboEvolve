@@ -1,6 +1,5 @@
 """Retrieve a named item from the island's middle drawer and close it."""
 
-import json
 import math
 from functools import cached_property
 
@@ -14,15 +13,15 @@ from task.registry import task
 from .base_kitchen_task import BaseKitchenTask
 from .common import (
     ASSETS,
-    ISLAND_SURFACE,
     ITEMS,
     RESTING_ORIENTATION,
     KitchenCheck,
     add_drawer_item,
     countertop_placement,
     drawer_geometry,
+    drawer_item_geometry,
     drawers_shut,
-    stable_poses,
+    stable_countertop_placement,
 )
 
 
@@ -53,13 +52,11 @@ class RetrieveSeasoning(BaseKitchenTask):
 
     def __init__(self, **options):
         super().__init__(**options)
+        self.cfg.observation_keys += ("actor/pepper/bbox", "actor/trash_roll/bbox", "actor/spice_packet/bbox")
         self.cfg.observation_keys += ("actor/*/qpos", "actor/*/qvel", "actor/*/qlimits", "actor/*/link/*/pose")
         self.drawers = drawer_geometry()
         self.stability = {}
-        self.sizes = {}
-        for name in self.names:
-            metadata = json.loads((self.object_dir / name / "metadata.json").read_text())
-            self.sizes[name] = tuple(size * self.object_scales[name] for size in metadata["size"])
+        self.sizes, self.centers = drawer_item_geometry(self.object_dir, self.names, self.object_scales)
 
     def sample(self, env, episode):
         return self.episode_at(env, episode)
@@ -102,7 +99,6 @@ class RetrieveSeasoning(BaseKitchenTask):
                 },
             )
         layouts = [self.sample(env, 0)[1] for env in range(self.cfg.scene.num_envs)]
-        pads = [f"robot/Embodies/aloha_agilex/Links/{arm}_link{i}" for arm in ("fl", "fr") for i in (7, 8)]
         for name in self.names:
             self.create_actor(
                 name=name,
@@ -113,8 +109,7 @@ class RetrieveSeasoning(BaseKitchenTask):
                 collision_exclusions=("drawer_1",),
                 configure_prim=configure_body,
             )
-            self.contact_sensor(f"{name}_fingers", name, pads)
-            self.contact_sensor(f"{name}_island", name, [ISLAND_SURFACE])
+            self.track_finger_contacts(name)
 
     def place_station(self, session, rows):
         self.place_rows(session, (row[-1] for row in rows.values()))
@@ -137,10 +132,8 @@ class RetrieveSeasoning(BaseKitchenTask):
 
     def target_bounds(self, obs):
         names = [self.selected(env) for env in obs.env_ids]
-        bounds = {n: self.bounds(Pose(obs.read(f"actor/{n}/pose")), n) for n in set(names)}
-        low = torch.stack([bounds[n][0][i] for i, n in enumerate(names)])
-        high = torch.stack([bounds[n][1][i] for i, n in enumerate(names)])
-        return low, high
+        boxes = {n: obs.read(f"actor/{n}/bbox") for n in set(names)}
+        return torch.stack([boxes[n][i] for i, n in enumerate(names)]).unbind(1)
 
     def clear_history(self, session):
         for env in session.env_ids:
@@ -151,16 +144,20 @@ class RetrieveSeasoning(BaseKitchenTask):
         rim_z = obs.read("actor/drawer_1/link/drawer/pose")[:, 2] + self.drawers[1]["rim"]
         return low[:, 2] > rim_z
 
+    def retrieved(self, obs):
+        names = [self.selected(env) for env in obs.env_ids]
+        _, placed = countertop_placement(self, obs, names)
+        return self.held(obs) | placed
+
     def lost(self, obs):
         low, _ = self.target_bounds(obs)
         return low[:, 2] < obs.read("actor/drawer_1/link/drawer/pose")[:, 2] - 0.05
 
     def completion_transition(self, obs, *, complete_only=False):
         names = [self.selected(env) for env in obs.env_ids]
-        poses, placed = countertop_placement(self, obs, names, pad_sensors=True)
-        closed = drawers_shut(obs, (1,)) & self.held(obs)
-        stable = stable_poses(obs, poses[:, None], placed & closed, self.stability,
-                              dt=getattr(self, "step_seconds", 1 / 60))
+        poses, placed = countertop_placement(self, obs, names)
+        closed = drawers_shut(obs, (1,)) & (placed | self.held(obs))
+        stable = stable_countertop_placement(obs, poses, placed & closed, self.stability)
         states = []
         for on_counter, shut, done in zip(placed.tolist(), closed.tolist(), stable, strict=True):
             if done:
@@ -184,12 +181,12 @@ class RetrieveSeasoning(BaseKitchenTask):
             initial_state="ready",
             dropped=self.lost,
             process_nodes=(
-                CheckNode(name="ready", transitions={"retrieved": self.held, "held": opened, "opened": self.ready}),
+                CheckNode(name="ready", transitions={"retrieved": self.retrieved, "held": opened, "opened": self.ready}),
                 CheckNode(
                     name="opened",
-                    transitions={"retrieved": self.held, "held": opened},
+                    transitions={"retrieved": self.retrieved, "held": opened},
                 ),
-                CheckNode(name="held", progress=0.4, transitions={"retrieved": self.held}),
+                CheckNode(name="held", progress=0.4, transitions={"retrieved": self.retrieved}),
                 CheckNode(
                     name="retrieved",
                     progress=0.6,

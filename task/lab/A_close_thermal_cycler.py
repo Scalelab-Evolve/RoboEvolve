@@ -15,48 +15,6 @@ from .base_lab_task import BaseLabTask, LAB_OBSERVATION_KEYS, INSTRUMENT_ARM_POS
 from .common import SettlingWindow, sample_instrument
 
 LATCH_KEY = "sensor/instrument_latch/locks"
-HANDLE_KEY = "sensor/cycler_handle/contact"
-
-
-class _HandleContact:
-    def __init__(self, link):
-        self.link = link
-        self.extensions = None
-
-    def __call__(self, extensions, owner, mask, *, device):
-        import torch
-        import warp as wp
-        from isaaclab.sim import SimulationContext
-
-        if self.extensions is not extensions:
-            model = SimulationContext.instance().physics_manager._solver.mj_model
-            names = [model.geom(index).name for index in range(model.ngeom)]
-            handle = [f"/{self.link}/" in name and "/instrument/" in name for name in names]
-            if not any(handle):
-                raise ValueError(f"No collision geometry found for cycler handle {self.link!r}")
-            self.handle = torch.tensor(handle, device=device)
-            self.robot = torch.tensor(["/robot/" in name for name in names], device=device)
-            self.rows = torch.arange(extensions.contact_capacity, device=device)
-            self.extensions = extensions
-        contact = extensions.contact
-        geom = wp.to_torch(contact.geom).long()
-        a, b = geom.clamp(0, len(self.handle) - 1).unbind(-1)
-        paired = (self.handle[a] & self.robot[b]) | (self.robot[a] & self.handle[b])
-        world_ids = wp.to_torch(contact.worldid).long()
-        world = world_ids.clamp(0, extensions.nworld - 1)
-        count = wp.to_torch(extensions.contact_count)[0]
-        torch._assert_async(count <= extensions.contact_capacity, "Contact capacity overflow")
-        valid = (
-            (self.rows < count)
-            & (world_ids == world)
-            & wp.to_torch(extensions.contact_valid)[world]
-            & ((geom >= 0) & (geom < len(self.handle))).all(-1)
-            & (wp.to_torch(contact.efc_address)[:, 0] >= 0)
-            & (wp.to_torch(contact.dist) <= 0.001)
-        )
-        counts = torch.zeros(extensions.nworld, device=device)
-        counts.scatter_add_(0, world, (valid & paired).to(counts))
-        return {"contact": counts[:, None]}
 
 
 @task("lab.A_close_thermal_cycler", category="laboratory")
@@ -148,16 +106,6 @@ class A_CloseThermalCycler(BaseLabTask):
         )
         self.create_sensor(SensorCfg(name="instrument_latch", native_cfg=latch, wrapper=latch))
         self.cfg.observation_keys += (LATCH_KEY,)
-        link = next(
-            point["base"] for point in metadata["points"]["functional"] if point["name"] == "lid-lever"
-        )
-        handle = MechanismSensorCfg(
-            prim_path="{ENV_REGEX_NS}/instrument",
-            output_callback=_HandleContact(link),
-            output_fields=("contact",),
-        )
-        self.create_sensor(SensorCfg(name="cycler_handle", native_cfg=handle, wrapper=handle))
-        self.cfg.observation_keys += (HANDLE_KEY,)
 
     def instruction(self, env_id: int) -> str:
         return (
@@ -190,10 +138,12 @@ class A_CloseThermalCycler(BaseLabTask):
         locked = self._locked(observation) & released
         if not initial:
             return ["locked" if ready else None for ready in locked.tolist()]
-        touched = (observation.read(HANDLE_KEY)[:, 0] > 0) & released
+        names = observation.metadata["actors"]["instrument"]["joint_names"]
+        lid = observation.read("actor/instrument/qpos")[:, names.index("j00_lid_hinge")]
+        closing = (self.lid_open - lid > pi / 36) & released
         return [
-            "locked" if ready else "handle" if touch else None
-            for ready, touch in zip(locked.tolist(), touched.tolist(), strict=True)
+            "locked" if ready else "handle" if moved else None
+            for ready, moved in zip(locked.tolist(), closing.tolist(), strict=True)
         ]
 
     def _turn(self, observation):

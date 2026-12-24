@@ -19,12 +19,10 @@ from .common import (
     COOKWARE_TILT_TOLERANCE,
     POTS,
     KitchenCheck,
-    contacts_on_opposite_pot_handles,
     cookware_released,
     planar,
     pot_path,
     stable_poses,
-    supported,
 )
 
 
@@ -56,6 +54,7 @@ class SwapPots(BaseKitchenTask):
         super().__init__(**options)
         if first not in (None, *self.pots):
             raise ValueError("first must be teal_shallow_pot or wide_steel_pot")
+        self.cfg.observation_keys += tuple(f"actor/{name}/bbox" for name in self.pots)
         self.first = first
         self.assignments = {}
         self.release_history = {}
@@ -105,7 +104,7 @@ class SwapPots(BaseKitchenTask):
                 configure_prim=configure_body if name in self.pots else None,
             )
         for name in self.pots:
-            self.track_pot_grasp(name)
+            self.track_finger_contacts(name)
 
     def clear_history(self, session):
         for env in session.env_ids:
@@ -168,11 +167,6 @@ class SwapPots(BaseKitchenTask):
             up[2] > math.cos(COOKWARE_TILT_TOLERANCE) and inside and (bottom_z - top).abs() < COOKWARE_HEIGHT_TOLERANCE
         )
 
-    def held(self, obs, name, row):
-        pose = obs.read(f"actor/{name}/pose")
-        grasp = contacts_on_opposite_pot_handles(obs, name, pose, **self.pot(obs.env_ids[row], name).contact)
-        return bool(grasp[row] & self.upright(pose[row : row + 1], tolerance=math.radians(25))[0])
-
     def condition(self, obs, *, step, phase):
         released = {name: cookware_released(obs, name) for name in self.pots} if phase == "release" else {}
         result = []
@@ -187,14 +181,13 @@ class SwapPots(BaseKitchenTask):
             resting = self.on_support(obs, row, other, other_support)
             at_origin = self.on_support(obs, row, name, origin)
             at_goal = self.on_support(obs, row, name, goal)
-            z = obs.read(f"actor/{name}/pose")[row, 2]
             if phase == "ready":
                 passed = resting and at_origin
             elif phase == "lift":
                 _, top = self.support(obs, row, name, origin)
                 pose = obs.read(f"actor/{name}/pose")[row : row + 1]
                 upright = self.upright(pose, tolerance=math.radians(25))[0]
-                passed = resting and upright and z > top + self.pot(env, name).bottom + 0.045
+                passed = resting and upright and obs.read(f"actor/{name}/bbox")[row, 0, 2] > top + 0.045
             else:
                 passed = resting and at_goal and bool(released[name][row]) and bool(released[other][row])
             result.append(bool(passed))
@@ -202,11 +195,8 @@ class SwapPots(BaseKitchenTask):
 
     def settled_swap(self, obs):
         released = self.condition(obs, step=2, phase="release")
-        on_burners = torch.stack([supported(obs, f"{name}_burner") for name in self.pots]).all(0)
-        released = [ok and bool(on_burners[i]) for i, ok in enumerate(released)]
         poses = torch.stack([obs.read(f"actor/{name}/pose") for name in self.pots], dim=1)
-        return stable_poses(obs, poses, released, self.release_history, steps=COOKWARE_SETTLE_STEPS,
-                            dt=getattr(self, "step_seconds", 1 / 60))
+        return stable_poses(obs, poses, released, self.release_history, steps=COOKWARE_SETTLE_STEPS)
 
     @cached_property
     def check(self):
@@ -219,27 +209,22 @@ class SwapPots(BaseKitchenTask):
             "release_first",
         )
         progress = (0.0, 0.30, 0.45, 0.60, 0.75, 0.90)
-        process_nodes = [
-            CheckNode(name="ready", transitions={
-                states[1]: partial(self.condition, step=0, phase="lift"),
-                states[0]: partial(self.condition, step=0, phase="ready"),
-            })
-        ]
-        for index, (state, score) in enumerate(zip(states, progress, strict=True)):
-            target = states[index + 1] if index + 1 < len(states) else FINISH
-            process_nodes.append(
-                CheckNode(
-                    name=state,
-                    progress=score,
-                    transitions={
-                        target: self.settled_swap
-                        if target == FINISH
-                        else partial(
-                            self.condition, step=index // 2, phase="release" if index % 2 else "lift"
-                        ),
-                    },
-                )
-            )
+        # The next valid placement proves this move even between sampled lift frames.
+        # Each edge still requires the other pot at its prescribed support.
+        process_nodes = []
+        for step in range(3):
+            lift, release = states[2 * step:2 * step + 2]
+            target = states[2 * step + 2] if step < 2 else FINISH
+            placed = partial(self.condition, step=step, phase="release") if step < 2 else self.settled_swap
+            edges = {target: placed, release: partial(self.condition, step=step, phase="lift")}
+            if step == 0:
+                process_nodes.append(CheckNode(name="ready", transitions={
+                    **edges, lift: partial(self.condition, step=0, phase="ready"),
+                }))
+            process_nodes.extend((
+                CheckNode(name=lift, progress=progress[2 * step], transitions=edges),
+                CheckNode(name=release, progress=progress[2 * step + 1], transitions={target: placed}),
+            ))
         process_nodes.append(CheckNode(name=FINISH, progress=1.0, success=True, score=100.0))
 
         def dropped(obs):

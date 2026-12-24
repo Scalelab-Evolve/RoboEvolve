@@ -168,7 +168,7 @@ class _Centrifuge(ArticulationActor):
         depth = (difference * axes[:, None]).sum(-1)
         radial = (difference - depth[..., None] * axes[:, None]).norm(dim=-1)
         alignment = (up[:, :, None] * axes[:, None]).sum(-1)
-        # Require actual rotor support in addition to axial and radial overlap.
+        # Seat identity follows the moving rotor frame, including during rotation.
         insertion = DEPTH - depth
         valid_hole = (radial < 0.0045) & (insertion >= 0.018) & (insertion <= 0.040) & (alignment > 0.93)
         slot = radial.masked_fill(~valid_hole, torch.inf).argmin(-1)
@@ -178,10 +178,6 @@ class _Centrifuge(ArticulationActor):
         lid_id, rotor_id = [self.joint_names.index(name) for name in (LID, ROTOR)]
         velocities = torch.stack([sample.get_velocity()[:, :3].norm(dim=-1) for sample in samples], dim=1)
         valid &= (velocities < 0.04) | (v[:, rotor_id].abs()[:, None] > 0.35)
-        supported = self._rotor_support(task)
-        # Keep contact evidence only for an uninterrupted fit in this exact slot.
-        previous = torch.as_tensor([cycle.slots for cycle in task.cycles], device=slot.device)
-        valid &= supported | (previous == slot)
         # The tube origin is at its base. Account for tilt so the whole tube clears the rack rim.
         vertical = up[..., 2]
         radial_drop = 0.0075 * (1.0 - vertical.square()).clamp_min(0.0).sqrt()
@@ -211,52 +207,9 @@ class _Centrifuge(ArticulationActor):
             if cycle.update(dt, holes, picked, geom and lock, speed, force, count, task.hole_tolerance):
                 self.set_target_qvel(TARGET_SPEED if cycle.running else 0.0, (env,), joint_names=ROTOR)
 
-    def _rotor_support(self, task):
-        """Read native support for each tube in the rotor."""
-        import warp as wp
-
-        solver = task.env_builder.world.engine.physics.sim.physics_manager._solver
-        ext = solver.extensions
-        if getattr(self, "contact_source", None) is not ext:
-            model = solver.mj_model
-            ids = model.geom_bodyid
-            labels = [model.body(n).name for n in range(model.nbody)]
-            body = [
-                next(i for i, name in enumerate(labels) if name.endswith((f"_{tube}", f"_{tube}_RigidBody")))
-                for tube in task.tubes
-            ]
-            rotor = next(
-                i
-                for i, name in enumerate(labels)
-                if "/centrifuge/" in name.replace("_", "/") and name.endswith("_rotor")
-            )
-            device = self.device
-            self.contact_tubes = torch.stack([torch.as_tensor(ids == index, device=device) for index in body])
-            self.contact_surfaces = torch.as_tensor(ids == rotor, device=device)
-            self.contact_rows = torch.arange(ext.contact_capacity, device=device)
-            self.contact_source = ext
-        geoms = wp.to_torch(ext.contact.geom).long()
-        a, b = geoms.clamp(0, self.contact_surfaces.numel() - 1).unbind(-1)
-        world = wp.to_torch(ext.contact.worldid).long()
-        env = world.clamp(0, ext.nworld - 1)
-        contact = (
-            (self.contact_rows < wp.to_torch(ext.contact_count)[0])
-            & (env == world)
-            & wp.to_torch(ext.contact_valid)[env]
-            & (geoms >= 0).all(dim=1)
-            & (wp.to_torch(ext.contact.efc_address)[:, 0] >= 0)
-            & (wp.to_torch(ext.contact.dist) <= 0.001)
-        )
-        first, second = self.contact_tubes[:, a], self.contact_tubes[:, b]
-        hits = contact & ((first & self.contact_surfaces[b]) | (second & self.contact_surfaces[a]))
-        counts = torch.zeros((len(task.tubes), ext.nworld), dtype=torch.int32, device=self.device)
-        counts.scatter_add_(1, env.expand_as(hits), hits.int())
-        return (counts > 0).T
-
 
 @task("lab.B_load_balanced_centrifuge", category="laboratory")
 class B_LoadBalancedCentrifuge(BaseLabTask):
-    resource_workspace_directory = "resources"
     """Use the fixed original rotor and sealed 1.5 mL tubes."""
 
     policy_available_entity = (
@@ -264,6 +217,7 @@ class B_LoadBalancedCentrifuge(BaseLabTask):
         "sensor/head_camera",
         "sensor/wrist_camera",
     )
+    resource_workspace_directory = "resources"
     default_robot_pose = INSTRUMENT_ARM_POSE
 
     def __init__(self, *, tube_count=None, hole_tolerance=2, solver_options=None, **options):

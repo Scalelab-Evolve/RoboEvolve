@@ -1,17 +1,20 @@
 """Asset-authored mechanism declarations; only the spawned stage is modified."""
 import json
 import math
+from bisect import bisect_left
 from copy import deepcopy
+from functools import cache
 
 
 def configure_asset(prim, stage, *, mechanisms, fixed=False, contact_pairs=None, initial_qpos=None):
-    from pxr import Sdf, Usd, UsdPhysics
+    from pxr import Sdf, UsdPhysics
+    from roboevolve.utils.usd_structure import schema_prims
     from roboevolve.scene.actor import configure_body
 
     configure_body(prim, stage, fixed=fixed)
     pending = dict(initial_qpos or {})
-    for joint in Usd.PrimRange(prim):
-        if joint.GetName() not in pending or not joint.IsA(UsdPhysics.Joint):
+    for joint in schema_prims(prim, UsdPhysics.Joint) if pending else ():
+        if joint.GetName() not in pending:
             continue
         value = float(pending.pop(joint.GetName()))
         angular = joint.IsA(UsdPhysics.RevoluteJoint)
@@ -34,19 +37,30 @@ def stage_declarations(stage, model=None):
     must agree across clones; poses and simulation state may differ by world.
     """
     count = max(1, model.world_count) if model is not None else 1
-    labels = {} if model is None else {
+    labels = {} if count == 1 else {
         str(label): int(world) for kind in ('body', 'joint', 'shape')
         for label, world in zip(getattr(model, kind+'_label'), getattr(model, kind+'_world').numpy())}
 
+    ordered = sorted(labels)
+
+    @cache
     def world_of(path):
-        worlds = {world for label, world in labels.items() if label == path or label.startswith(path+'/')}
+        # The exact owner and all its descendants must agree, even if the
+        # owner itself has a body label. Ignore similarly named siblings.
+        worlds = {labels[path]} if path in labels else set()
+        prefix = path + '/'
+        for i in range(bisect_left(ordered, prefix), len(ordered)):
+            if not ordered[i].startswith(prefix):
+                break
+            worlds.add(labels[ordered[i]])
         if len(worlds) != 1:
             raise ValueError(f'Mechanism path must belong to one native world: {path}: {sorted(worlds)}')
         return worlds.pop()
 
     worlds = [({}, {}) for _ in range(count)]
     records = [dict() for _ in range(count)]
-    for prim in stage.Traverse():
+    from roboevolve.utils.usd_structure import Attribute, schema_prims
+    for prim in schema_prims(stage.GetPseudoRoot(), Attribute("roboevolve:autobio")):
         attribute = prim.GetAttribute('roboevolve:autobio')
         if not attribute or not attribute.HasAuthoredValueOpinion():
             continue

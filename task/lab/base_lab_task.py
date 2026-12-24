@@ -45,20 +45,12 @@ class LabTaskCfg(TaskCfg):
     physics_dt: float = LAB_PHYSICS_DT
     decimation: int = LAB_DECIMATION
 
+    @property
+    def control_dt(self):
+        return self.physics_dt * self.decimation
+
 
 class BaseLabTask(BaseTask):
-    default_policy_keys = (
-        "view/description",
-        "view/arms",
-        "view/kinematics",
-        "robot/*/embodiment",
-        "robot/*/qpos",
-        "robot/*/qvel",
-        "robot/*/target_qpos",
-        "robot/*/link/*/pose",
-        "sensor/*/rgb",
-    )
-    policy_available_entity: tuple[str, ...] = ()
     provides_scene_layout = True
     allow_third_view = False
     contact_substeps = 1
@@ -90,23 +82,6 @@ class BaseLabTask(BaseTask):
     def task_name(self):
         # Direct construction (outside load_task) uses the same public ID.
         return "lab." + type(self).__module__.rsplit(".", 1)[-1]
-
-    @property
-    def policy_available_keys(self):
-        """Restrict each field to the named arms and RGB cameras of this task."""
-        entities = self.policy_available_entity
-        fields = super().policy_available_keys
-        result = []
-        for pattern in self.default_policy_keys:
-            if pattern not in fields:
-                continue
-            if pattern.startswith("view/"):
-                if any(name.startswith("robot/") for name in entities):
-                    result.append(pattern)
-                continue
-            kind, field = pattern.split("/*/", 1)
-            result.extend(f"{name}/{field}" for name in entities if name.startswith(kind + "/"))
-        return tuple(result)
 
     @property
     def cameras_enabled(self):

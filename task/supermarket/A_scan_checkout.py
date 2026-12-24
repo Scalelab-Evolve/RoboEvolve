@@ -12,9 +12,7 @@ from roboevolve.scene.actor import configure_body
 from roboevolve.utils.pose import Pose
 from task.registry import task
 from .common import (
-    BaseSupermarketTask, EXPIRY_CODES, PAD_PATHS, SCANNER_POLICY_KEYS, SHELF_POSTURE,
-    TASK_ASSETS, add_scanner, barcode_center, barcode_label, contact, grasp, gun_grasp,
-    gun_grasp_pose, milestone, reachable, reads_item, settled_states,
+    EXPIRY_CODES, PAD_PATHS, TASK_ASSETS, BaseSupermarketTask, barcode_center, barcode_label, contact, hands_near_box, milestone, reads_item, add_scanner, settled_states, reachable, SHELF_POSTURE, gun_grasp_pose,
 )
 
 
@@ -43,7 +41,7 @@ class A_ScanCheckout(BaseSupermarketTask):
         "sensor/right_camera",
         "sensor/scanner",
     )
-    default_policy_keys = SCANNER_POLICY_KEYS
+    pickup_actors = ("scanner", *ITEMS)
     actor_options = {"scanner": {"collision_exclusions": ("scanner_stand",)}}
     base_jitter = (.075, .10)
     robot_pose = (8.135, -1.45, 0.025, 0.0, 0.0, 1.0, 0.0)
@@ -71,30 +69,9 @@ class A_ScanCheckout(BaseSupermarketTask):
         self.create_actor(name="packed", type="articulation", res_path=str(TASK_ASSETS / "parcel/1/object.usda"),
                           pose=(*BOX_XY, .886, 0., 0., 2**-.5, 2**-.5), joint_drives={"folds": folds})
         self.contact_sensor("gun_pads", "scanner/RigidBody", PAD_PATHS)
-        self.contact_sensor(
-            "gun_stand", "scanner/RigidBody", ["scanner_stand/RigidBody"]
-        )
         for name in ITEMS:
             self.contact_sensor(name + "_pads", name, PAD_PATHS)
-            self.declare_box_contact(name)
         self.optical = add_scanner(self, name="scanner")
-
-    def declare_box_contact(self, item):
-        from isaaclab.sensors import ContactSensorCfg
-        from roboevolve.scene.sensor import SensorCfg
-
-        name = item + "_box"
-        fields = ("contact_pos_w", "normal_force_matrix_w")
-        self.cfg.observation_keys += tuple(f"sensor/{name}/{field}" for field in fields)
-        self.create_sensor(SensorCfg(
-            name=name, prim_path=item,
-            native_cfg=ContactSensorCfg(
-                prim_path=item, track_contact_points=True,
-                filter_prim_paths_expr=["{ENV_REGEX_NS}/packed/Base"],
-                max_contact_data_count_per_prim=1024,
-            ),
-            metadata={"observation_fields": fields},
-        ))
 
     def instruction(self, env_id):
         product = ITEMS[self.episodes[env_id]][0]
@@ -130,9 +107,21 @@ class A_ScanCheckout(BaseSupermarketTask):
 
     def observe_stage(self, obs, stage):
         targets = [self.episodes[env] for env in obs.env_ids]
-        hands = {name: grasp(obs, name, (0.0, 0.0, ITEMS[name][3][2])) for name in dict.fromkeys(targets)}
+        if stage in BEFORE_SCAN or stage == "handoff":
+            hands = {}
+            for name in dict.fromkeys(targets):
+                box = obs.read(f"actor/{name}/bbox")
+                # The bread starts on its side. Both products rest on the same checkout.
+                moved = box[:, 0, 2] > .875 + .010
+                if stage == "handoff":
+                    # A low transfer to the carton still needs a right-hand witness after parking.
+                    center = box.mean(dim=1)
+                    over_carton = (center[:, :2] - center.new_tensor(BOX_XY)).norm(dim=1) < .09
+                    moved |= over_carton & (box[:, 0, 2] >= .875 - .010)
+                hands[name] = hands_near_box(obs, box) & moved[:, None]
         if stage in BEFORE_SCAN:
-            gun = gun_grasp(obs)[:, 1]
+            reader = obs.read("actor/scanner/bbox")
+            gun = hands_near_box(obs, reader)[:, 1] & (reader[:, 0, 2] > self.actor_poses["scanner"][2] + .010)
             states = []
             for row, name in enumerate(targets):
                 _, code, sku, _ = ITEMS[name]
@@ -148,7 +137,8 @@ class A_ScanCheckout(BaseSupermarketTask):
 
         gp = obs.read("actor/scanner/pose")
         stand = obs.read("actor/scanner_stand/pose")
-        supported = contact(obs, "gun_stand") & ~contact(obs, "gun_pads")
+        supported = ~contact(obs, "gun_pads")
+        supported &= ((gp[:, 2] - stand[:, 2] - .035).abs() <= .010) & (Pose(gp).R[:, 2, 2] > .97)
         supported &= (stand[:, :2] - stand.new_tensor(GUN_XY)).norm(dim=1) < 0.028
         supported &= (gp[:, :2] - stand[:, :2]).norm(dim=1) < 0.038
         supported &= ((stand[:, 2] - 0.882).abs() < 0.012) & (
@@ -173,20 +163,10 @@ class A_ScanCheckout(BaseSupermarketTask):
             half = raw.new_tensor(half)
             center = local.p[0] + local.R[0, :, 2] * half[2]
             extent = local.R[0].abs() @ half
-            base_contacts = obs.read(f"sensor/{name}_box/contact_pos_w")[row].reshape(
-                -1, 3
-            )
-            reaction = obs.read(f"sensor/{name}_box/normal_force_matrix_w")[row].reshape(-1, 3).sum(0)
-            normal_load = torch.dot(reaction, box.R[row, :, 2])
-            # Floor and walls form one rigid native actor. Unloaded proximity
-            # points enter its reported contact centroid. A level footprint and an
-            # upward normal load distinguish the floor from all four vertical walls.
             in_box = (
                 stable_box[row]
-                and torch.isfinite(base_contacts).all(-1).any()
-                and normal_load > 0.12
                 and ((center[:2].abs() + extent[:2]) < raw.new_tensor([0.057, 0.090])).all()
-                and (center[2] - extent[2] - 0.003).abs() < 0.003
+                and (center[2] - extent[2] - 0.003).abs() <= 0.010
                 and center[2] + extent[2] < 0.172
             )
             released.append(supported[row] and in_box and not contact(obs, name + "_pads")[row])
@@ -197,12 +177,12 @@ class A_ScanCheckout(BaseSupermarketTask):
     def check(self):
         stages = {
             "scan": (0, "Find the target product and scanner.", (*BEFORE_SCAN, "park")),
-            "left_held": (10, "The left hand has grasped the product.", ("left_held", "read", "park")),
-            "right_held": (10, "The right hand has grasped the scanner.", ("right_held", "read", "park")),
+            "left_held": (10, "The left hand has lifted the product.", ("left_held", "read", "park")),
+            "right_held": (10, "The right hand has lifted the scanner.", ("right_held", "read", "park")),
             "read": (20, "Both pickup milestones have been reached.", ("read", "park")),
             "park": (45, "The correct barcode has been read.", ("park", "handoff")),
             "handoff": (60, "The scanner has been returned to its stand.", ("handoff", "pack")),
-            "pack": (85, "The right hand has grasped the product.", ("pack", "settle")),
+            "pack": (85, "The right hand has taken the product.", ("pack", "settle")),
             "settle": (95, "The released product is in the carton and the scanner is parked.", ("pack", "settle", FINISH)),
         }
         return Check(

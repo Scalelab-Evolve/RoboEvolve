@@ -17,7 +17,7 @@ import torch
 from plugin.check import FINISH, CheckNode
 from plugin.randomizer import RandomSlotSwap, jitter_xy, sample_valid
 from plugin.tool.check import (
-    ActorKeys, RobotKeys, contact_mask, grasp_established, pad_contacts, paired_grasps,
+    RobotKeys, contact_mask, height_tolerance, pad_contacts, paired_grasps, stable_pose_window,
 )
 from roboevolve.interface import VisualPrim
 from roboevolve.scene.actor import configure_body
@@ -25,7 +25,7 @@ from roboevolve.scene.sensor import BarcodeScannerCfg
 # The RoboRSIBench native camera probe imports this decoder from the task package.
 from roboevolve.scene.sensor.sensors.barcode_scanner import code39_widths, decode_centered_barcode as decode_centered_barcode
 from roboevolve.utils.pose import Pose
-from task.base_task import ALOHA_POLICY_KEYS, BaseTask, TaskCfg, DEFAULT_OBSERVATION_KEYS
+from task.base_task import BaseTask, TaskCfg, DEFAULT_OBSERVATION_KEYS
 
 
 ASSET_ROOT = Path(__file__).resolve().parents[2] / "assets"
@@ -47,8 +47,6 @@ EXPIRY_PRODUCTS = {
 }
 EXPIRY_ASSETS = {name: TASK_ASSETS / sku / str(index) / "object.usda"
                  for name, (sku, index) in EXPIRY_PRODUCTS.items()}
-SCANNER_RESULT_KEY = "sensor/scanner/result"
-SCANNER_POLICY_KEYS = (*ALOHA_POLICY_KEYS, SCANNER_RESULT_KEY)
 
 
 def clear_display_levels(prim, stage, *, levels, configure=None):
@@ -62,8 +60,6 @@ def clear_display_levels(prim, stage, *, levels, configure=None):
 
 class BaseSupermarketTask(BaseTask):
 
-    default_policy_keys = ALOHA_POLICY_KEYS
-    policy_available_entity: tuple[str, ...] = ()
     room_file = ROOM / "room.usda"
     fixtures = ("freezer", "freezer_south")
     working_shelves = ()
@@ -74,8 +70,11 @@ class BaseSupermarketTask(BaseTask):
     actor_assets = EXPIRY_ASSETS
     robot_pose = (1.65, -4.4, .025, 0, 0, 1, 0)
 
+    pickup_actors = ()
+
     def __init__(self, *, include_sensors=False):
         observations = list(DEFAULT_OBSERVATION_KEYS)
+        observations.extend(f"actor/{name}/bbox" for name in self.pickup_actors)
         if include_sensors:
             observations.extend(f"sensor/{name}/rgb"
                                 for name in ("head_camera", "left_camera", "right_camera"))
@@ -84,22 +83,6 @@ class BaseSupermarketTask(BaseTask):
         ]))
         self.include_sensors = include_sensors
         self.robot_name = "aloha-agilex-mobile"
-
-    @property
-    def policy_available_keys(self):
-        """Narrow the configured field list for tasks that declare public entities."""
-        fields = super().policy_available_keys
-        entities = self.policy_available_entity
-        # ALOHA's derived robot views have no entity segment in their public path.
-        robot_views = ("view/description", "view/arms", "view/kinematics")
-
-        def allowed(field):
-            entity = "robot/robot" if field in robot_views else "/".join(field.split("/", 2)[:2])
-            if entity not in entities:
-                return False
-            return entity != "sensor/scanner" or field == SCANNER_RESULT_KEY
-
-        return tuple(field for field in fields if allowed(field))
 
     @abstractmethod
     def instruction(self, env_id: int) -> str:
@@ -170,13 +153,12 @@ class BaseSupermarketTask(BaseTask):
     def bind_observations(self, session, world):
         # Only infinite lights are shared. Area lights must follow each room.
         if len(world.scene.env_prim_paths) > 1:
-            from pxr import Usd, UsdLux
+            from pxr import UsdLux
+            from roboevolve.utils.usd_structure import schema_prims
 
             for path in world.scene.env_prim_paths[1:]:
                 root = world.sim.stage.GetPrimAtPath(f"{path}/room/Lighting")
-                infinite = [p for p in Usd.PrimRange(root)
-                            if p.IsA(UsdLux.DomeLight) or p.IsA(UsdLux.DistantLight)]
-                for light in infinite:
+                for light in schema_prims(root, (UsdLux.DomeLight, UsdLux.DistantLight)):
                     light.SetActive(False)
         super().bind_observations(session, world)
 
@@ -220,25 +202,10 @@ class BaseSupermarketTask(BaseTask):
         self.cfg.observation_keys += ("sensor/review_camera/rgb",)
 
 
-def settled_states(obs, valid, poses, anchors, retry, *, waiting="settle", steps=20, distance=.005):
-    """Require the same released poses throughout the requested physics window."""
-    states = []
-    step = obs.metadata['physics_step']
-    for row, env in enumerate(obs.env_ids):
-        if not valid[row]:
-            anchors.pop(env, None)
-            states.append(retry)
-            continue
-        if env not in anchors:
-            anchors[env] = step, poses[row].clone()
-        start, anchor = anchors[env]
-        moved = (poses[row,:,:3]-anchor[:,:3]).norm(dim=1).max() > distance
-        rotated = (poses[row,:,3:]*anchor[:,3:]).sum(1).abs().min() < .999
-        if moved or rotated or step < start:
-            anchors[env] = step, poses[row].clone()
-            start = step
-        states.append(FINISH if step-start >= steps else waiting)
-    return states
+def settled_states(obs, valid, poses, anchors, retry, *, waiting="settle", steps=20):
+    """Check the full pose window in each task-local environment."""
+    stable = stable_pose_window(obs, poses, valid, anchors, steps=steps, by_world=False)
+    return [retry if not ok else FINISH if done else waiting for ok, done in zip(valid, stable, strict=True)]
 
 
 def upright_goods(poses, home_z, *, min_up, drop):
@@ -246,16 +213,21 @@ def upright_goods(poses, home_z, *, min_up, drop):
     return (up >= min_up) & (poses[..., 2] >= home_z - drop)
 
 
-# Freezer layout, bottle contacts and reachability.
+# Freezer layout, bottle contacts and shared extraction.
 
 # World Z of the load-bearing plates. The freezer origin is 10 mm above the floor.
+BOTTLE_SPAWN_GAP = .002
 LEVEL_Z = (.554876, .968995, 1.383113)
 FREEZER_RAIL_HEIGHT = .03157
 # Keep 20 mm available for tracking error and small tilts during a crossing.
 FREEZER_LIFT = FREEZER_RAIL_HEIGHT + .020
 FREEZER_PUSH_HEIGHT = FREEZER_RAIL_HEIGHT + .025
-FREEZER_SHELF_FRONT = -13.105739
-CABINET_FRONT = -12.97
+# World-space bounds of /World/Base/Shelf{0,1,2}/Plate in the south freezer.
+# The header and the closed door handle project farther into the aisle than the opening.
+FREEZER_SHELF_X = (1.13885, 1.95085)
+FREEZER_SHELF_REAR = -13.77397
+FREEZER_SHELF_FRONT = -13.10550
+CABINET_FRONT = FREEZER_SHELF_FRONT
 # Inner face of the guard at -13.14268, plus room for the bottle and ±10 mm jitter.
 ROW_Y = -13.193
 FREEZER_LANES = tuple(round(1.545 + .076 * column, 3) for column in range(-4, 5))
@@ -273,6 +245,12 @@ class Drink:
     radius: float = .025
     height: float = .185
 
+    @property
+    def bottle_name(self):
+        # PhysX env_* globs cross path separators. A bare SKU would also
+        # select the non-rigid Display/Stock/Models prototype in each freezer.
+        return f"bottle_{self.sku}"
+
 
 DRINKS = (
     Drink("rock_ipa", "HOPPERS ROCK IPA"),
@@ -284,7 +262,7 @@ WINE = Drink("wine", "wine", .035, .285)
 
 
 def bottle_pose(x, level, row=0, *, front=ROW_Y, heights=LEVEL_Z):
-    return (x, front - row * DEPTH_PITCH, heights[level] + .002, 0., 0., 1., 0.)
+    return (x, front - row * DEPTH_PITCH, heights[level] + BOTTLE_SPAWN_GAP, 0., 0., 1., 0.)
 
 
 @dataclass(frozen=True)
@@ -434,7 +412,15 @@ ALOHA_HANDS = (
 )
 
 
-FREEZER_HANDS = ALOHA_HANDS
+def hands_near_box(obs, boxes, *, margin=.035):
+    """Associate the lifted item with a hand without requiring contact reports."""
+    lo, hi = boxes.unbind(1)
+    hands = []
+    for side in ("fl", "fr"):
+        wrist = Pose(obs.read(f"robot/robot/link/{side}_link6/pose"))
+        tcp = wrist.p + .146 * wrist.R[:, :, 0]
+        hands.append(((tcp >= lo - margin) & (tcp <= hi + margin)).all(-1))
+    return torch.stack(hands, dim=1)
 
 
 class FreezerObservations:
@@ -459,14 +445,21 @@ class FreezerObservations:
         points = self.target_field(obs, "sensor/{}_fingers/contact_pos_w")
         return contact_mask(points).unflatten(-1, (2, 2))
 
-    def grasp_actor(self, obs, pose):
-        points = self.target_field(obs, "sensor/{}_fingers/contact_pos_w")
-        return ActorKeys(pose, points, center=(0., 0., .075))
+    def lifted(self, obs):
+        boxes = self.target_field(obs, "actor/{}/bbox")
+        episodes = [self.task.episodes[env] for env in obs.env_ids]
+        start_z = boxes.new_tensor([ep.poses[ep.target][2] for ep in episodes])
+        return boxes[:, 0, 2] >= start_z - BOTTLE_SPAWN_GAP + .010 - 1e-7
 
-    def target_held(self, obs, pose):
-        actor = self.grasp_actor(obs, pose)
-        held = [grasp_established(obs, actor, hand, max_distance=.070) for hand in FREEZER_HANDS]
-        return torch.stack(held, dim=1).any(1)
+    def taken(self, obs):
+        pose = self.target_pose(obs)
+        return self.target_clear(obs, pose) & self.carried(obs, pose)
+
+    def carried(self, obs, pose):
+        # After clearing the cabinet the hand may descend below the original shelf.
+        boxes = self.target_field(obs, "actor/{}/bbox")
+        above_floor = boxes[:, 0, 2] > .10
+        return above_floor & (self.lifted(obs) | self.target_clear(obs, pose)) & hands_near_box(obs, boxes).any(1)
 
     @staticmethod
     def door_open(obs):
@@ -475,17 +468,17 @@ class FreezerObservations:
     def at_source(self, obs, pose):
         starts = pose.new_tensor([self.task.episodes[env].poses[self.task.episodes[env].target][:3]
                                   for env in obs.env_ids])
-        return ((pose[:, :3] - starts).norm(dim=-1) < .045) & (Pose(pose).R[:, 2, 2] > .94)
+        return ((pose[:, :2] - starts[:, :2]).norm(dim=-1) < .045) & (Pose(pose).R[:, 2, 2] > .94)
 
-    def grasp_at_source(self, obs):
+    def lifted_at_source(self, obs):
         pose = self.target_pose(obs)
-        return self.door_open(obs) & self.at_source(obs, pose) & self.target_held(obs, pose)
+        return self.door_open(obs) & self.at_source(obs, pose) & self.lifted(obs)
 
     def protected_bottles_upright(self, obs, *, min_up=.90, drop=.05):
         names = tuple(self.task.bottles)
         poses = torch.stack([obs.read(f"actor/{name}/pose") for name in names], dim=1)
         episodes = [self.task.episodes[env] for env in obs.env_ids]
-        home_z = poses.new_tensor([[episode.poses[name][2] for name in names] for episode in episodes])
+        home_z = poses.new_tensor([[episode.poses[name][2] for name in names] for episode in episodes]) - BOTTLE_SPAWN_GAP
         return (upright_goods(poses, home_z, min_up=min_up, drop=drop)
                 | torch.tensor([[name == episode.target for name in names] for episode in episodes],
                                device=poses.device)).all(-1)
@@ -523,7 +516,7 @@ def mixed_drink_stock(shelves, requested_drinks):
             for lane in range(len(FREEZER_LANES)):
                 unique = singles.get((level, lane)) if row == 0 else None
                 drink = unique or (rear if row == 2 else front)[(lane + 2 * level) % len(FREEZER_LANES)]
-                name = drink.sku if unique else f"{drink.sku}_{level}_{row}_{lane}"
+                name = drink.bottle_name if unique else f"{drink.sku}_{level}_{row}_{lane}"
                 stock[name] = (drink, (level, lane, row))
     return stock
 
@@ -538,7 +531,7 @@ def mixed_drink_layout(stock, shelves, candidates):
     return RandomSlotSwap(slots, poses, candidates, reachable)
 
 
-# Shelf layout, object observations.
+# Shelf layout, object observations and arm trajectories.
 
 TRAIN_HEIGHTS = (.438, .857, 1.2205)
 SHELF_FRONT = .63
@@ -670,9 +663,12 @@ def date_label(item, *, assets_root=ASSET_ROOT, prim="RigidBody/Label"):
     return VisualPrim(prim, str(template), (("BatchDate/Image.inputs:file", str(date_texture(item.date))),))
 
 
+SHELF_SPAWN_GAP = .0015
+
+
 def slot(x, y, surface, *, quarter_turn=True):
     quat = (0., 0., sqrt(.5), sqrt(.5)) if quarter_turn else (0., 0., 0., 1.)
-    return (x, y, surface + .0015, *quat)
+    return (x, y, surface + SHELF_SPAWN_GAP, *quat)
 
 
 RACK_Y = (-7.03, -4.30)
@@ -718,7 +714,7 @@ class ShelfObservations:
     def at_pose(pose, reference, *, planar=.014, vertical=.008, alignment=.995):
         delta = pose[..., :3] - reference[..., :3]
         return ((delta[..., :2].norm(dim=-1) <= planar)
-                & (delta[..., 2].abs() <= vertical)
+                & ((delta[..., 2] + SHELF_SPAWN_GAP).abs() <= vertical + 1e-7)
                 & ((pose[..., 3:] * reference[..., 3:]).sum(-1).abs() >= alignment))
 
     @staticmethod
@@ -744,34 +740,33 @@ class ShelfObservations:
         homes = poses.new_tensor([[self.task.episodes[env].poses[name] for name in names] for env in obs.env_ids])
         return poses, homes
 
-    def layout_state(self, obs):
+    def target_state(self, obs):
         episodes = [self.task.episodes[env] for env in obs.env_ids]
-        products = [episode.products for episode in episodes]
-        names = self.task.grasp_names or tuple(dict.fromkeys(episode.target for episode in episodes))
-        poses, homes = self.product_poses(obs, names)
-        targets = torch.tensor([names.index(episode.target) for episode in episodes], device=poses.device)
-        rows = torch.arange(len(episodes), device=poses.device)
-        points = torch.stack([obs.read(f"sensor/{name}_pads/contact_pos_w") for name in names], dim=1)
-        product_rotations = Pose(poses.flatten(0, 1)).R.reshape(*poses.shape[:2], 3, 3)
-        grasp_heights = poses.new_tensor([[row[name].grasp_height for name in names] for row in products])
-        grasp_centers = poses[..., :3] + product_rotations[..., 2] * grasp_heights[..., None]
-        pads, confirmed = paired_grasps(obs, grasp_centers, points, ALOHA_HANDS,
-                                        min_span=self.min_pad_span, max_distance=.052)
-        touching = pads.flatten(2).any(-1)
-        grasped = confirmed.any(-1)
-        home = self.at_pose(poses, homes, **self.task.home_tolerance)
-        return episodes, rows, targets, poses, home, touching, grasped
+        names = tuple(dict.fromkeys(ep.target for ep in episodes))
+        def read(field):
+            values = {name: obs.read(f"actor/{name}/{field}") for name in names}
+            return torch.stack([values[ep.target][i] for i, ep in enumerate(episodes)])
+        poses = read("pose")
+        homes = poses.new_tensor([ep.poses[ep.target] for ep in episodes])
+        return episodes, poses, homes, read("bbox")
 
     def start(self, obs):
-        _, rows, targets, _, home, touching, _ = self.layout_state(obs)
+        episodes, poses, homes, _ = self.target_state(obs)
         for env_id in obs.env_ids:
             self.task.settling.pop(env_id, None)
-        return home[rows, targets] & ~touching[rows, targets]
+        options = self.task.home_tolerance
+        if "vertical" not in options:
+            heights = poses.new_tensor([ep.products[ep.target].dimensions[2] for ep in episodes])
+            options = {**options, "vertical": height_tolerance(heights / 2, .008)}
+        return self.at_pose(poses, homes, **options)
 
-    def pick_transition(self, obs):
-        _, rows, targets, _, home, _, grasped = self.layout_state(obs)
-        acquired = home[rows, targets] & grasped[rows, targets]
-        return ["carry" if held else "pick" for held in acquired]
+    @staticmethod
+    def above_shelf(homes, boxes, height):
+        return boxes[:, 0, 2] >= homes[:, 2] - SHELF_SPAWN_GAP + height - 1e-7
+
+    def lifted(self, obs):
+        _, _, homes, boxes = self.target_state(obs)
+        return self.above_shelf(homes, boxes, .010)
 
 
 # Front and second rank of the original grain bay. Deeper stock stays in the scene.
@@ -833,10 +828,6 @@ def grasp(obs, name, center, *, gun=False):
     _, confirmed = paired_grasps(obs, where, points, ALOHA_HANDS,
                                  min_span=.007 if gun else .020, max_distance=.049 if gun else .063)
     return confirmed
-
-
-def gun_grasp(obs):
-    return grasp(obs, "scanner", (-0.0028, -0.0094, 0.0238), gun=True)
 
 
 def scanner_geometry(task):

@@ -46,7 +46,8 @@ def mesh_arrays(prim):
 
 class CollisionScene:
     def __init__(self, stage, env_paths, origins, primary_source, *, exclude, roots=()):
-        from pxr import Usd, UsdGeom, UsdPhysics
+        from pxr import UsdGeom, UsdPhysics
+        from roboevolve.utils.usd_structure import schema_prims
 
         self.source, self.origins = primary_source, origins
         frame = primary_source.read()
@@ -55,13 +56,13 @@ class CollisionScene:
         self.meshes, self.indices, self.static_poses = [], [], []
         for env_path, origin, excluded in zip(env_paths, origins, exclude):
             meshes, indices, poses = [], [], []
-            for prim in Usd.PrimRange(stage.GetPrimAtPath(env_path), Usd.TraverseInstanceProxies()):
+            for prim in schema_prims(stage.GetPrimAtPath(env_path), UsdPhysics.CollisionAPI, proxies=True):
                 path = str(prim.GetPath())
                 if path == excluded or path.startswith(excluded+'/'):
                     continue
                 if roots and not any(path == env_path+'/'+root or path.startswith(env_path+'/'+root+'/') for root in roots):
                     continue
-                if not prim.HasAPI(UsdPhysics.CollisionAPI) or not UsdPhysics.CollisionAPI(prim).GetCollisionEnabledAttr().Get():
+                if not UsdPhysics.CollisionAPI(prim).GetCollisionEnabledAttr().Get():
                     continue
                 points, triangles = mesh_arrays(prim)
                 body = prim

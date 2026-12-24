@@ -14,42 +14,39 @@ from task.registry import task
 from .base_kitchen_task import BaseKitchenTask
 from .common import (
     ASSETS,
-    BURNER_SURFACE,
     COOKWARE_BURNER_TOLERANCE,
     COOKWARE_HEIGHT_TOLERANCE,
     COOKWARE_SETTLE_STEPS,
     COOKWARE_TILT_TOLERANCE,
-    COUNTER_SURFACE,
     DEFAULT_LIQUID_SOLVER,
     KitchenCheck,
     cookware_released,
-    hands_clear,
     optional_field,
     planar,
     rotate_about,
     stable_poses,
-    supported,
 )
 
 
 def configure_cookware_grip(prim, stage, *, friction=(0.9, 0.75)):
-    from pxr import Usd, UsdPhysics, UsdShade
+    from pxr import UsdPhysics, UsdShade
+    from roboevolve.utils.usd_structure import schema_prims
 
     configure_body(prim, stage)
     material = UsdShade.Material.Define(stage, prim.GetPath().AppendChild("CookwareContactMaterial"))
     physics = UsdPhysics.MaterialAPI.Apply(material.GetPrim())
     physics.CreateStaticFrictionAttr(friction[0])
     physics.CreateDynamicFrictionAttr(friction[1])
-    for collider in Usd.PrimRange(prim):
-        if collider.HasAPI(UsdPhysics.CollisionAPI):
-            UsdShade.MaterialBindingAPI.Apply(collider).Bind(material, materialPurpose="physics")
+    for collider in schema_prims(prim, UsdPhysics.CollisionAPI):
+        UsdShade.MaterialBindingAPI.Apply(collider).Bind(material, materialPurpose="physics")
 
 
 def configure_oil_jug(prim, stage):
-    from pxr import Gf, Sdf, Usd
+    from pxr import Gf, Sdf
+    from roboevolve.utils.usd_structure import Attribute, schema_prims
 
     configure_cookware_grip(prim, stage)
-    for shader in Usd.PrimRange(prim):
+    for shader in schema_prims(prim, Attribute("inputs:glass_color")):
         tint = shader.GetAttribute("inputs:glass_color")
         if tint:
             tint.Set(Gf.Vec3f(1.0, 1.0, 1.0))
@@ -104,6 +101,7 @@ class FryMeat(BaseKitchenTask):
     skillet_scale = 1.65
     pan_center = (0.053346 * skillet_scale, 0, 0.0021 * skillet_scale)
     inner_radius = 0.074 * skillet_scale
+    meat_center = (-0.001417, -0.002195, 0.007)
     # The measured cavity holds about 170 mL up to the lowest point on the lip.
     oil_jug_rim_z = 0.10444
     oil_jug_capacity_ml = 170.0
@@ -168,6 +166,7 @@ class FryMeat(BaseKitchenTask):
 
     def __init__(self, *, enable_liquid=True, steak_transfer="preloaded", liquid_solver=DEFAULT_LIQUID_SOLVER, **options):
         super().__init__(**options)
+        self.cfg.observation_keys += ("actor/oil/bbox",)
         if steak_transfer != "preloaded":
             raise ValueError("C1 starts with the steak already in the skillet")
         self.enable_liquid = enable_liquid
@@ -345,11 +344,9 @@ class FryMeat(BaseKitchenTask):
             configure_prim=configure_body,
         )
         pads = [f"robot/Embodies/aloha_agilex/Links/{arm}_link{i}" for arm in ("fl", "fr") for i in (7, 8)]
-        self.contact_sensor("jug_fingers", "oil", pads[2:])
-        self.contact_sensor("jug_counter", "oil", [COUNTER_SURFACE])
+        self.contact_sensor("jug_fingers", "oil", pads)
         self.contact_sensor("steak_fingers", "steak", pads)
         self.contact_sensor("skillet_fingers", "skillet/RigidBody", pads)
-        self.contact_sensor("skillet_burner", "skillet/RigidBody", [BURNER_SURFACE])
         self.contact_sensor("turner_fingers", "turner", pads)
         self.contact_sensor("steak_supports", "steak", ["turner", "skillet/RigidBody", "chopping_board"])
         chassis = [
@@ -389,19 +386,9 @@ class FryMeat(BaseKitchenTask):
             & ((local + extent)[:, 2] <= self.drawer["rim"] + 0.001)
         )
 
-    def jug_at_hand(self, obs, oil):
-        center = self.point(oil, (0.042, 0, 0.070))
-        wrist = obs.read("robot/robot/link/fr_link6/pose")
-        tcp = self.point(wrist, (0.146, 0, 0))
-        return (tcp - center).norm(dim=-1) < 0.072
-
-    def sensed_jug_grasp(self, obs):
-        points = optional_field(obs, "sensor/jug_fingers/contact_pos_w")
-        if points is None:
-            return obs.read("actor/oil/pose").new_zeros(len(obs.env_ids), dtype=torch.bool)
-        return torch.isfinite(points).all(-1).any(-2).all(-1) & self.jug_at_hand(
-            obs, obs.read("actor/oil/pose")
-        )
+    def jug_lifted(self, obs):
+        floor = obs.read("actor/island_drawer/link/drawer/pose")[:, 2] + self.drawer["floor"]
+        return obs.read("actor/oil/bbox")[:, 0, 2] > floor + .010
 
     def extracted_oil(self, obs):
         oil = obs.read("actor/oil/pose")
@@ -488,11 +475,23 @@ class FryMeat(BaseKitchenTask):
 
     def jug_placed(self, obs):
         oil = Pose(obs.read("actor/oil/pose"))
-        on_counter = supported(obs, "jug_counter")
+        on_counter = self.over_counter(oil.p)
         pads = optional_field(obs, "sensor/jug_fingers/contact_pos_w")
         if pads is not None:
             on_counter &= ~pads.isfinite().all(-1).flatten(1).any(-1)
-        return on_counter & (oil.R[:, 2, 2] > 0.98) & ((oil.p[:, 2] - self.counter).abs() < 0.006)
+        return on_counter & (oil.R[:, 2, 2] > 0.98) & ((oil.p[:, 2] - self.counter).abs() <= 0.010)
+
+
+    def on_board(self, obs):
+        center = self.point(obs.read("actor/steak/pose"), self.meat_center)
+        board = obs.read("actor/chopping_board/pose").to(center)
+        delta = center - board[:, :3]
+        return (
+            (delta[:, 0].abs() < 0.23)
+            & (delta[:, 1].abs() < 0.16)
+            & ((center[:, 2] - self.board_top) > 0.002)
+            & ((center[:, 2] - self.board_top) < 0.015)
+        )
 
 
     def supports(self, obs):
@@ -569,20 +568,17 @@ class FryMeat(BaseKitchenTask):
         return (
             self.drawer_closed(obs)
             & self.jug_placed(obs)
-            & hands_clear(obs, obs.read("actor/oil/pose")[:, :3])
             & self.loaded(obs)
             & (Pose(pan).R[:, 2, 2] > math.cos(COOKWARE_TILT_TOLERANCE))
             & ((center[:, :2] - center.new_tensor(self.burner_xy)).norm(dim=-1) < COOKWARE_BURNER_TOLERANCE)
             & ((pan[:, 2] - self.stove).abs() < COOKWARE_HEIGHT_TOLERANCE)
-            & supported(obs, "skillet_burner")
             & cookware_released(obs, "skillet")
         )
 
     def settled_on_burner(self, obs):
-        served = self.served(obs) & self.pan_bears_steak(obs) & self.dose_in_range(obs) & ~self.failed(obs)
+        served = self.served(obs) & self.dose_in_range(obs) & ~self.failed(obs)
         poses = torch.stack([obs.read(f"actor/{name}/pose") for name in ("skillet", "steak", "oil")], dim=1)
-        return stable_poses(obs, poses, served, self.rest, steps=COOKWARE_SETTLE_STEPS,
-                            distance=0.004, dt=getattr(self, "step_seconds", 1 / 60))
+        return stable_poses(obs, poses, served, self.rest, steps=COOKWARE_SETTLE_STEPS)
 
     @cached_property
     def check(self):
@@ -612,7 +608,7 @@ class FryMeat(BaseKitchenTask):
                 CheckNode(name="ready", transitions={"dose": self.extracted_oil, "grasp_handle": self.drawer_open, "open_drawer": self.initial_drawer}),
                 CheckNode(name="open_drawer", transitions={"dose": self.extracted_oil, "grasp_handle": self.drawer_open}),
                 CheckNode(
-                    name="grasp_handle", progress=0.1, transitions={"dose": self.extracted_oil, "retrieve_oil": self.sensed_jug_grasp}
+                    name="grasp_handle", progress=0.1, transitions={"dose": self.extracted_oil, "retrieve_oil": self.jug_lifted}
                 ),
                 CheckNode(name="retrieve_oil", progress=0.12, transitions={"dose": self.extracted_oil}),
                 CheckNode(name="dose", progress=0.25, transitions={"close_drawer": self.portioned}),

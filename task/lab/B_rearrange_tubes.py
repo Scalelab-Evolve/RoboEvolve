@@ -21,6 +21,7 @@ from .common import (
     WELLS_MM,
     SettlingWindow,
     sample_prints,
+    TUBE_SEAT_Z_TOLERANCE,
     sample_rack_center,
     tube_still,
     ur5e_pad_paths,
@@ -178,7 +179,7 @@ class B_RearrangeTubes(BaseLabTask):
             output_callback=_RackReadback(
                 self.names,
                 self._rack_name,
-                ur5e_pad_paths(self.asset_resources.assets_root),
+                ur5e_pad_paths(self.asset_resources),
             ),
         )
         self.create_sensor(SensorCfg(self._sensor_name, native_cfg=native, wrapper=native))
@@ -218,7 +219,7 @@ class B_RearrangeTubes(BaseLabTask):
         desired = poses.new_tensor(self.slots)[list(slots), :3, 3]
         return (
             ((roots[..., :2] - desired[:, :2]).norm(dim=-1) < 0.009)
-            & ((roots[..., 2] - desired[:, 2]).abs() < 0.0035)
+            & ((roots[..., 2] - desired[:, 2]).abs() <= TUBE_SEAT_Z_TOLERANCE)
             & upright
         )
 

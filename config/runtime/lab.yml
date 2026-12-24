@@ -15,8 +15,20 @@ worlds:
       hdr:
         enabled: false
       lights:
-        - ${..settings.lights.0}
-        - ${..settings.lights.1}
+        # Keep the lab rig independent of the order of the global background lights.
+        - name: key
+          type: rect
+          pose: [-1.2, -0.8, 2.8, 0, 0, 0, 1]
+          intensity: 450.0
+          color_temperature: 6500.0
+          width: 1.5
+          height: 1.5
+          normalize: true
+        - name: fill
+          type: distant
+          pose: [0, 0, 0, 0.2588190451, 0, 0, 0.9659258263]
+          intensity: 150.0
+          angle: 5.0
         - name: white_dome
           type: dome
           intensity: 1300.0

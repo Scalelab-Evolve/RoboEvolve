@@ -20,13 +20,12 @@ from roboevolve.engine.renderer._isaaclab.tube_liquid import (
     liquid_fill_geometry,
 )
 from roboevolve.scene.actor.actors.meshplane_fluid import attach_tube_liquids
-from roboevolve.scene.sensor import PipetteSensorCfg, TubeContactSensor
+from roboevolve.scene.sensor import PipetteSensorCfg, TubeContactSensorCfg
 from task.registry import task
 
 from .base_lab_task import LAB_OBSERVATION_KEYS, BaseLabTask
 from .common import (
     ARM_JOINTS,
-    LAB_WORKBENCH_RACKS,
     PIPETTE_REST,
     PIPETTE_WRIST_CAMERA,
     TIP_ROTATION,
@@ -99,12 +98,11 @@ class _TubeModel:
     liquid_ml: tuple[float, float]
     barrel_grip_height: float
     cap_grip_height: float
-    closed_radius: float
     closed_height: float
 
 
-SMALL_TUBE = _TubeModel("15ml", (10.3, 10.8), 0.060, 0.1188, 0.012, 0.12260)
-LARGE_TUBE = _TubeModel("50ml", (34.0, 36.0), 0.060, 0.11475, 0.01775, 0.11965)
+SMALL_TUBE = _TubeModel("15ml", (10.3, 10.8), 0.060, 0.1188, 0.12260)
+LARGE_TUBE = _TubeModel("50ml", (34.0, 36.0), 0.060, 0.11475, 0.11965)
 TUBE_MODELS = (SMALL_TUBE, SMALL_TUBE, LARGE_TUBE, LARGE_TUBE)
 
 
@@ -241,54 +239,17 @@ class _LiquidSurfaces:
         )
 
 
-class _TubeReadback(TubeContactSensor):
-    def bind(self, solver, extensions):
-        super().bind(solver, extensions)
-        names = [solver.mj_model.geom(i).name for i in range(solver.mj_model.ngeom)]
-        self.source_rack = torch.tensor(
-            ["/source_rack/" in name for name in names],
-            device=self.parts.device,
-        )
-        if not self.source_rack.any():
-            raise ValueError("Missing native source rack colliders")
-
-    def __call__(self, extensions, owner, mask, *, device):
-        import warp as wp
-
-        result = super().__call__(extensions, owner, mask, device=device)
-        c = extensions.contact
-        ids = wp.to_torch(c.geom).long()
-        a, b = ids.clamp(0, len(self.parts) - 1).unbind(-1)
-        supported = ((self.parts[a] == 0) & self.source_rack[b]) | (
-            (self.parts[b] == 0) & self.source_rack[a]
-        )
-        worlds = wp.to_torch(c.worldid).long()
-        env = worlds.clamp(0, extensions.nworld - 1)
-        valid = (
-            (self.rows < wp.to_torch(extensions.contact_count)[0])
-            & ((ids >= 0) & (ids < len(self.parts))).all(-1)
-            & (env == worlds)
-            & wp.to_torch(extensions.contact_valid)[env]
-            & (wp.to_torch(c.efc_address)[:, 0] >= 0)
-            & (wp.to_torch(c.dist) <= 0.001)
-        )
-        counts = torch.zeros(extensions.nworld, device=device)
-        counts.scatter_add_(0, env, (supported & valid).to(counts.dtype))
-        result["tube_support"] = counts[:, None]
-        return result
-
-
 @dataclass
 class _History:
     episode: int
     step: int
+    opened_count: int = 0
     completed: int = 0
     sampled: bool = False
     dispensed: bool = False
     phase: str = "open"
     previous_open: tuple[bool, ...] | None = None
     entry_plunger: float = 0.0
-    entry_step: int = 0
     released_plunger: float = 0.0
     dose_stroke: float = 0.0
     failed: bool = False
@@ -436,7 +397,7 @@ class B_SampleTubes(BaseLabTask):
         self.create_robot(cap_arm)
         self.create_robot(_make_pipette(self, handling, include_cameras=include_cameras))
         self.fingers = {
-            role: ur5e_pad_paths(self.asset_resources.assets_root, role)
+            role: ur5e_pad_paths(self.asset_resources, role)
             for role in ("holding_arm", "cap_arm")
         }
         self.liquid = _LiquidSurfaces(self.asset_resources.assets_root, volumes)
@@ -449,7 +410,7 @@ class B_SampleTubes(BaseLabTask):
                 "actor/source_rack/pose/env",
                 TIP_LINK,
                 "robot/*/target_qpos",
-                *(f"sensor/liquid/{field}" for field in (*sensor.output_fields, "plunger")),
+                "sensor/liquid/plunger",
             ]
         )
         self.views = {}
@@ -481,9 +442,6 @@ class B_SampleTubes(BaseLabTask):
             self.cfg.observation_keys.append("sensor/*/rgb")
 
     def _declare_samples(self):
-        from roboevolve.engine.physics.mujoco_autobio.sensor import MechanismSensorCfg
-        from roboevolve.scene.sensor import SensorCfg
-
         self.sample_keys = []
         self.thread_pitches = []
         self.thread_centers = []
@@ -558,15 +516,9 @@ class B_SampleTubes(BaseLabTask):
                     source_prim_path=info.metadata["source_prim_path"],
                     configure_prim=with_label(self.sample_visuals[name], configure),
                 )
-            fields = ("contacts", "pad_contacts", "part_velocities", "tube_support")
-            native = MechanismSensorCfg(
-                prim_path="{ENV_REGEX_NS}/" + tube,
-                contact_group=group,
-                output_fields=fields,
-                output_callback=_TubeReadback(identity, self.fingers),
-            )
-            self.create_sensor(SensorCfg(group, native_cfg=native, wrapper=native))
-            keys = tuple(f"sensor/{group}/{field}" for field in fields)
+            sensor = TubeContactSensorCfg(identity, self.fingers, contact_group=group)
+            self.create_sensor(sensor.sensor(group))
+            keys = tuple(f"sensor/{group}/{field}" for field in sensor.output_fields)
             self.sample_keys.append(keys)
             self.cfg.observation_keys.extend([f"actor/{tube}/pose/env", f"actor/{cap}/pose/env", *keys])
         self.mouths = np.asarray(mouths)
@@ -606,7 +558,7 @@ class B_SampleTubes(BaseLabTask):
             self.cap_heights,
         )
         axes = rotations[:, :, 2]
-        active, clear_rack, steady = [], [], []
+        active, steady = [], []
         rack_rotation = Rotation.from_quat(rack[3:])
         local_slots = self.slot_frames[:, :3, 3]
         rack_tubes = rack_rotation.inv().apply(tubes[:, :3] - rack[:3])
@@ -618,22 +570,8 @@ class B_SampleTubes(BaseLabTask):
             & (slot_offsets[:, 2] <= RETURN_SLOT_HEIGHT[1])
             & (rack_axes[:, 2] > 0.985)
         )
-        # Compiled source-rack enclosure at its shared workbench pose.
-        rack_min = np.array((-0.3125, -0.338, 0.824)) - LAB_WORKBENCH_RACKS[0][1]
-        rack_max = np.array((-0.1075, -0.242, 0.884)) - LAB_WORKBENCH_RACKS[0][1]
-        for i, (contact, _, speeds, support) in enumerate(self.sample_keys):
+        for i, (contact, _, speeds) in enumerate(self.sample_keys):
             active.append(read(contact)[2 * i] > 0)
-            source_contact = read(support)[0] > 0
-            tube = TUBE_MODELS[i]
-            ends = np.stack((rack_tubes[i], rack_tubes[i] + tube.closed_height * rack_axes[i]))
-            section = tube.closed_radius * np.sqrt(np.maximum(0.0, 1.0 - rack_axes[i] ** 2))
-            clear_rack.append(
-                not source_contact
-                and (
-                    np.any(ends.min(axis=0) - section > rack_max)
-                    or np.any(ends.max(axis=0) + section < rack_min)
-                )
-            )
             velocity = read(speeds).reshape(-1, 6)
             steady.append(
                 np.linalg.norm(velocity[:, :3], axis=1).max() < 0.025
@@ -652,16 +590,13 @@ class B_SampleTubes(BaseLabTask):
             yaw=yaw,
             retained=active & covers_mouth,
             in_slot=in_slot,
-            clear_rack=np.asarray(clear_rack),
             steady=np.asarray(steady),
             gap=gap,
             alignment=alignment,
             covered=covers_mouth,
             thread=active,
             tip=local_tip,
-            thumb=float(read("sensor/liquid/thumb_ctrl")[0]),
             plunger=float(read("sensor/liquid/plunger")[0]),
-            velocity=read("sensor/liquid/geom_velocity").reshape(len(IDENTITIES), 3),
         )
 
     def _advance(self, history, body, env, epoch, step):
@@ -673,16 +608,19 @@ class B_SampleTubes(BaseLabTask):
         tips = body["tip"]
         above_rim = tips[index, 2] - self.liquid.rims[index, 2]
         stroke = abs(body["plunger"])
-        pressed = body["thumb"] > 0.70
-        # Hold the aliquot while closing and returning the source and opening
-        # the receiver. A stroke in transit would expel it outside the receiver.
-        if history.sampled and not history.dispensed and history.phase != "dispense":
-            if pressed and stroke - history.released_plunger > MIN_DOSE_STROKE:
+        if not np.isfinite(stroke):
+            return
+        pressed = stroke >= 0.002
+        # Measure travel from the most released position, including any
+        # remaining rebound during withdrawal. A second press must be in the receiver.
+        if (history.sampled or history.phase == "exit") and not history.dispensed:
+            history.released_plunger = min(history.released_plunger, stroke)
+            if history.phase != "dispense" and stroke - history.released_plunger >= MIN_DOSE_STROKE:
                 history.failed = True
                 return
-            history.released_plunger = min(history.released_plunger, stroke)
         if history.phase == "open":
             if opened and not was_open:
+                history.opened_count = history.completed + 1
                 history.phase = "prepress" if index == source else "dispense"
             return
         if history.phase in ("close", "return"):
@@ -705,40 +643,27 @@ class B_SampleTubes(BaseLabTask):
             plane = self.liquid.plane(env, index)
             submerged = self.liquid.submerged(index, tips[index], plane)
         if history.phase == "prepress":
-            if above_rim > 0.0 and pressed and stroke > 0.002:
+            if above_rim > 0.0 and pressed:
                 history.phase = "insert"
         elif history.phase == "insert":
-            if submerged and pressed and stroke > 0.002:
+            if submerged and pressed:
                 history.phase = "draw"
                 history.entry_plunger = stroke
-                history.entry_step = step
-            elif body["thumb"] < 0.60:
+            elif not pressed:
                 history.phase = "prepress"
         elif history.phase == "draw":
             if not submerged:
                 history.failed = True
-            elif (
-                body["thumb"] < 0.50
-                and history.entry_plunger - stroke > MIN_DOSE_STROKE
-                and step - history.entry_step >= 40
-            ):
+            elif history.entry_plunger - stroke >= MIN_DOSE_STROKE:
                 history.phase = "exit"
                 history.released_plunger = stroke
             return
         elif history.phase == "exit":
-            if not pressed:
-                history.released_plunger = min(history.released_plunger, stroke)
             if above_rim <= 0.008:
-                return
-            if pressed:
-                history.failed = True
                 return
             history.sampled = True
             history.dose_stroke = history.entry_plunger - history.released_plunger
         elif history.phase == "dispense":
-            if not pressed:
-                history.released_plunger = min(history.released_plunger, stroke)
-                return
             dose = stroke - history.released_plunger
             if dose >= MIN_DOSE_STROKE and not self.liquid.inside(destination, tips[destination]):
                 history.failed = True
@@ -757,7 +682,7 @@ class B_SampleTubes(BaseLabTask):
             history.phase = "close"
 
     def _settled(self, observation):
-        step = observation.metadata["physics_step"]
+        step = observation.metadata["revision"]
         valid = []
         for row, env in enumerate(observation.env_ids):
             epoch = observation.metadata["episode_ids"][env]
@@ -769,7 +694,7 @@ class B_SampleTubes(BaseLabTask):
                 valid.append(False)
                 continue
             surfaces = self.liquid.states[env]
-            if step > history.step:
+            if step != history.step:
                 for index in self.orders[env][: history.completed]:
                     history.observe_seal(body, index)
                 if not history.failed and history.completed < len(self.orders[env]):
@@ -799,7 +724,11 @@ class B_SampleTubes(BaseLabTask):
             history = self.history.get(env)
             valid = history is not None and history.episode == observation.metadata["episode_ids"][env]
             result.append(
-                25 * history.sampled + 25 * history.dispensed + 20 * history.completed if valid else 0.0
+                15 * history.opened_count
+                + 20 * history.sampled
+                + 20 * history.dispensed
+                + 10 * history.completed
+                if valid else 0.0
             )
         return result
 

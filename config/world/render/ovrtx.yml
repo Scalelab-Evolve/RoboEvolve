@@ -1,6 +1,18 @@
 # One pool per runtime. Workers alternate frames and keep their own DLSS history.
 backend: ovrtx
 engines: 2
+# Share local render atlases on CUDA. CPU staging is retained for isolated workers.
+# cuda_ipc: true
+# Optional. One host CUDA ID per child. Omit to inherit the Runtime device.
+# worker_gpus: [1, 1]
+# Alternatively reserve one Ray GPU per entry on a connected cluster.
+# worker_nodes: ["192.0.2.10", "192.0.2.11"]
+# Optional fixed slots per camera. Combine with lazy observations and render_on_step=false.
+# env_batch_size: 4
+# Permanent per-environment lenses. Overrides engines, cycles through worker_gpus.
+# resident_envs_per_worker: 32
+# worker_gpus: [0, 1, 2, 3]
+# on_demand: true
 # Queue RGB snapshots while physics advances. Explicit current-frame reads still wait.
 pipeline: true
 # auto groups cameras with matching resolution and intrinsics per sample.

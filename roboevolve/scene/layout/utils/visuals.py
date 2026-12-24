@@ -1,19 +1,20 @@
 """Attach visual USD prims without creating another physics body or actor view."""
-from functools import lru_cache
 from pathlib import Path
 
 
-@lru_cache(maxsize=256)
-def _validate_asset(path, inputs):
+def _validate_asset(path, inputs, *, stage=None):
     from pxr import Sdf, Usd, UsdPhysics
 
-    stage = Usd.Stage.Open(path)
+    from roboevolve.utils.usd_structure import schema_paths
+
+    if stage is None:
+        stage = Usd.Stage.Open(path)
     root = stage.GetDefaultPrim()
     if not root or stage.GetCompositionErrors():
         raise ValueError(f"Invalid visual asset: {path}")
-    for prim in stage.Traverse():
-        if prim.HasAPI(UsdPhysics.RigidBodyAPI) or prim.HasAPI(UsdPhysics.CollisionAPI) or prim.IsA(UsdPhysics.Joint):
-            raise ValueError(f"Visual references must contain no bodies, colliders or joints: {path}")
+    physics = (UsdPhysics.RigidBodyAPI, UsdPhysics.CollisionAPI, UsdPhysics.Joint)
+    if schema_paths(stage.GetPseudoRoot(), physics):
+        raise ValueError(f"Visual references must contain no bodies, colliders or joints: {path}")
     for key in inputs:
         if Sdf.Path(key).IsAbsolutePath() or ".." in key.split("/"):
             raise ValueError(f"Expected a relative visual input path: {key!r}")
@@ -22,10 +23,11 @@ def _validate_asset(path, inputs):
             raise ValueError(f"Invalid asset input {key!r} in {path}")
 
 
-def apply_visuals(stage, env_paths, env_ids, visuals):
+def apply_visuals(stage, env_paths, env_ids, visuals, *, resources=None):
     """Commit selected local child references in one USD change block."""
     from pxr import Sdf
 
+    validate = resources.validate_visual if resources is not None else _validate_asset
     edits = []
     for name, rows in visuals.items():
         if not Sdf.Path.IsValidIdentifier(name):
@@ -36,7 +38,7 @@ def apply_visuals(stage, env_paths, env_ids, visuals):
             target = Sdf.Path(env_paths[env]).AppendChild(name).AppendPath(visual.path)
             if not stage.GetPrimAtPath(target.GetParentPath()):
                 raise ValueError(f"Missing visual parent for {target}")
-            _validate_asset(visual.usd_path, tuple(key for key, _ in visual.asset_inputs))
+            validate(visual.usd_path, tuple(key for key, _ in visual.asset_inputs))
             for _, path in visual.asset_inputs:
                 if not Path(path).is_file():
                     raise FileNotFoundError(path)

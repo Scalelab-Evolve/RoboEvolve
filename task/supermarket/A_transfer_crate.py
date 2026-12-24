@@ -5,14 +5,15 @@ from math import atan2, cos, sin, sqrt
 import torch
 from plugin.check import FINISH, Check
 from plugin.randomizer import jitter_xy
-from plugin.tool.check import grasp_aperture_fits, pad_contacts
+from plugin.tool.check import pad_contacts
 from roboevolve.scene.actor import configure_body
 from roboevolve.utils.pose import Pose
 
 from task.registry import task
 
 from .common import (
-    BaseSupermarketTask, PAD_PATHS, TASK_ASSETS, milestone, settled_states,
+    TASK_ASSETS, BaseSupermarketTask,
+    PAD_PATHS, milestone, settled_states,
 )
 
 COUNTER_A = (1.86, -2.38, .882)
@@ -21,6 +22,7 @@ COUNTER_B = (7.35, -1.93, .874)
 
 @task("supermarket.A_transfer_crate", category="mobile")
 class A_TransferCrate(BaseSupermarketTask):
+    pickup_actors = ("crate",)
     policy_available_entity = (
         "robot/robot",
         "sensor/head_camera",
@@ -53,7 +55,6 @@ class A_TransferCrate(BaseSupermarketTask):
             linear_gain=6.0, angular_gain=7.0,
         )
         self.contact_sensor("crate_fingers", "crate", PAD_PATHS)
-        self.declare_counter_contacts()
 
     # Clear rectangles for an unloaded chassis, clipped further by the 1 m disk.
     # The west rack ends at X=.64. A starts at (1.51, -2.68), and the produce
@@ -85,67 +86,37 @@ class A_TransferCrate(BaseSupermarketTask):
             self.settling.pop(env, None)
         return super().reset_session(session, shuffle=shuffle, episode_ids=episode_ids)
 
-    counter_meshes = (
-        "room/CheckoutA/Parts/SideB/sm_checkoutcounter_1B",
-        "room/CheckoutB/Parts/Main/sm_checkoutcounter_1",
-        "room/CheckoutB/Parts/SideB/sm_checkoutcounter_1B",
-        "room/CheckoutB/Parts/SideC/sm_checkoutcounter_1C",
-    )
-
-    def declare_counter_contacts(self):
-        from isaaclab.sensors import ContactSensorCfg
-        from roboevolve.scene.sensor import SensorCfg
-
-        fields = ("contact_pos_w", "normal_force_matrix_w")
-        self.cfg.observation_keys += tuple(f"sensor/crate_counters/{field}" for field in fields)
-        self.create_sensor(SensorCfg(
-            name="crate_counters", prim_path="crate",
-            native_cfg=ContactSensorCfg(
-                prim_path="crate", track_contact_points=True,
-                filter_prim_paths_expr=["{ENV_REGEX_NS}/" + path for path in self.counter_meshes],
-                max_contact_data_count_per_prim=1024,
-            ),
-            metadata={"observation_fields": fields},
-        ))
 
     def at_counter(self, obs, station):
-        if station == COUNTER_B:
-            height = obs.read("actor/crate/pose")[:, 2]
-            forces = obs.read("sensor/crate_counters/normal_force_matrix_w")
-            # An upward load on a B mesh distinguishes placement from side contact.
-            supported = forces[:, :, 1:, 2].sum(dim=(1, 2)) > .12
-            return supported & (height > COUNTER_B[2] - .05)
-        points = obs.read("sensor/crate_counters/contact_pos_w")
-        supported = torch.isfinite(points[:, :, 0]).all(-1).any(1)
         crate = Pose(obs.read("actor/crate/pose"))
-        centered = (crate.p[:, :2] - crate.p.new_tensor(station[:2])).norm(dim=-1) < .105
-        return supported & centered & ((crate.p[:, 2] - station[2]).abs() < .009) & (crate.R[:, 2, 2] > .99)
+        x, y, _ = crate.p.unbind(1)
+        bottom = obs.read("actor/crate/bbox")[:, 0, 2]
+        upright = crate.R[:, 2, 2] > .99
+        if station == COUNTER_A:
+            centered = (crate.p[:, :2] - crate.p.new_tensor(station[:2])).norm(dim=-1) < .105
+            return upright & centered & ((bottom - station[2]).abs() <= .010 + 1e-7)
+        # Measured flat tops of the belt, bagging area and the two side counters.
+        valid = torch.zeros_like(upright)
+        for x0, x1, y0, y1, top in (
+            (7.04, 7.62, -2.61, -1.41, .874),
+            (7.02, 7.65, -1.41, -.07, .882),
+            (7.77, 8.40, -.71, -.09, .882),
+            (7.64, 8.28, -2.62, -2.00, .882),
+        ):
+            valid |= (x >= x0) & (x <= x1) & (y >= y0) & (y <= y1) & ((bottom - top).abs() <= .010 + 1e-7)
+        return upright & valid
 
-    def both_sides(self, obs):
-        crate = Pose(obs.read("actor/crate/pose"))
-        pads, spans = pad_contacts(obs.read("sensor/crate_fingers/contact_pos_w"))
-        # With one supporting pad, use the 32 mm rim width in place of a measured span.
-        widths = torch.where(pads.all(-1), spans, .032)
-        hands = pads.any(-1)
-        offsets = []
-        for i, (arm, link) in enumerate((("left", "fl"), ("right", "fr"))):
-            hands[:, i] &= grasp_aperture_fits(obs, arm, widths[:, i])
-            wrist = Pose(obs.read(f"robot/robot/link/{link}_link6/pose"))
-            tcp = wrist.p + .146 * wrist.R[:, :, 0]
-            offsets.append(((tcp - crate.p) * crate.R[:, :, 0]).sum(-1))
-        return hands.all(1) & (offsets[0] * offsets[1] < -.025)
-
-    def grasp_crate(self, obs):
+    def lift_crate(self, obs):
         crate_xy = obs.read("actor/crate/pose")[:, :2]
-        near_source = (crate_xy-crate_xy.new_tensor(COUNTER_A[:2])).norm(dim=1) < .20
-        return self.both_sides(obs) & near_source
+        near_source = (crate_xy - crate_xy.new_tensor(COUNTER_A[:2])).norm(dim=1) < .20
+        return near_source & (obs.read("actor/crate/bbox")[:, 0, 2] > COUNTER_A[2] + .015)
 
     def carry(self, obs):
         crate_xy = obs.read("actor/crate/pose")[:, :2]
         # Bounds of the three checkout B meshes, including edge clearance.
         lower, upper = crate_xy.new_tensor(((6.75, -2.90), (8.67, .20)))
         near_b = ((crate_xy >= lower) & (crate_xy <= upper)).all(-1)
-        arrived = self.at_counter(obs, COUNTER_B) | (near_b & self.both_sides(obs))
+        arrived = self.at_counter(obs, COUNTER_B) | (near_b & (obs.read("actor/crate/bbox")[:, 0, 2] >= COUNTER_B[2] - .01))
         return ["lower_crate" if reached else "carry" for reached in arrived]
 
     def released_on_b(self, obs):
@@ -160,7 +131,7 @@ class A_TransferCrate(BaseSupermarketTask):
     def release(self, obs):
         released = self.released_on_b(obs)
         return settled_states(obs, released, obs.read("actor/crate/pose")[:, None], self.settling,
-                              "carry", waiting="release", steps=15, distance=.007)
+                              "carry", waiting="release")
 
     @cached_property
     def check(self):
@@ -170,7 +141,8 @@ class A_TransferCrate(BaseSupermarketTask):
                 milestone("source", 0, "Confirm the crate is supported at checkout A.",
                           transitions={"grasp": lambda obs: self.at_counter(obs, COUNTER_A)}),
                 milestone("grasp", 10, "Grasp the crate from opposite sides at checkout A.",
-                          transitions={"carry": self.grasp_crate}),
+                          transitions={"lower_crate": lambda obs: self.at_counter(obs, COUNTER_B),
+                                       "carry": self.lift_crate}),
                 milestone("carry", 50, "Carry the crate to checkout B.",
                           transition=self.carry, targets=("carry", "lower_crate")),
                 milestone("lower_crate", 75, "Set the crate onto the destination counter and release both grippers.",

@@ -48,7 +48,7 @@ def _validate_articulation_resources(name, entries, present, old=None, *, resour
         path = resources.prepare_actor(entry).resource.usd_path
         key = (str(path), entry.resource.source_prim_path)
         if key not in checked:
-            stage = Usd.Stage.Open(str(path))
+            stage = resources.source_stage(path) if hasattr(resources, "source_stage") else Usd.Stage.Open(str(path))
             root = stage.GetPrimAtPath(entry.resource.source_prim_path)
             if not root:
                 raise ValueError(f"{name} env {env}: missing articulation source prim")
@@ -237,7 +237,8 @@ def _merge_state(fresh, old, replaced, selected):
 
 
 def _commit(world, prepared, runtime_paths, selected, timings):
-    from pxr import Usd, UsdPhysics
+    from pxr import UsdPhysics
+    from roboevolve.utils.usd_structure import schema_paths
     from isaaclab.sim.utils.stage import get_current_stage
     from isaaclab.sim.spawners.from_files.from_files import spawn_from_usd_file
 
@@ -360,9 +361,7 @@ def _commit(world, prepared, runtime_paths, selected, timings):
                     if cfg.actor_type == "articulation"
                     else UsdPhysics.RigidBodyAPI
                 )
-                matches = [
-                    str(p.GetPath()) for p in Usd.PrimRange(root) if p.HasAPI(api)
-                ]
+                matches = schema_paths(root, api)
                 if len(matches) != 1:
                     raise ValueError(
                         f"{name} env {env}: expected one physics root, got {matches}"

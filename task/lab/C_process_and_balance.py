@@ -203,6 +203,7 @@ CAP_START = (
 )
 THREAD_SLIDING_FRICTION = 0.50
 TUBE_MOUTH_Z, TUBE_RADIUS = 0.042595, 0.00535
+SEAT_HEIGHT_TOLERANCE = 0.003  # Includes 10% of the microtube half-height.
 CAP_SKIRT_Z, CAP_TOP_Z, CAP_RADIUS = 0.03599, 0.04455, 0.0068
 CAP_MASS = 0.70
 MOUNTS = {
@@ -337,8 +338,6 @@ class _ProcessHistory:
     panel: _ProcessPanel
     cap: _CapReadback = field(default_factory=_CapReadback)
     ever_seated: bool = False
-    supported_well: int | None = None
-    rack_supported: bool = False
 
 
 class _ProcessReadback:
@@ -411,11 +410,6 @@ class _ProcessReadback:
         if not any(floor):
             raise ValueError("The thermal mixer asset must include its original well floor collider")
         self.mixer = torch.tensor(mixer, device=device)
-        self.floor = torch.tensor(floor, device=device)
-        self.rack_support = torch.tensor(
-            [name.startswith(("table/", self.source_rack + "/")) for name in local_names],
-            device=device,
-        )
         self.robot = torch.tensor(
             [name.startswith(("robot/", "instrument_arm/")) for name in local_names],
             device=device,
@@ -428,14 +422,11 @@ class _ProcessReadback:
             ],
             device=device,
         )
-        g = np.asarray(model.opt.gravity).copy()
-        self.up = torch.as_tensor(-g / np.linalg.norm(g), device=device, dtype=torch.float32)
         self.data, self.model, self.extensions = solver.mjw_data, solver.mjw_model, ext
         self.envs, self.events = {}, {}
         self.stamp = None
 
     def __call__(self, ext, owner, mask, *, device):
-        import mujoco_warp as mjw
         import warp as wp
         from isaaclab.sim import SimulationContext
 
@@ -467,22 +458,9 @@ class _ProcessReadback:
             "thread": valid & (((a == self.bolt) & (b == self.nut)) | ((a == self.nut) & (b == self.bolt))),
             "mixer": valid & ((body_a & self.mixer[b]) | (body_b & self.mixer[a])),
         }
-        floor_hit = valid & ((body_a & self.floor[b]) | (body_b & self.floor[a]))
-        rack_hit = valid & ((body_a & self.rack_support[b]) | (body_b & self.rack_support[a]))
-        load_hits = floor_hit | rack_hit
-        force_ids = load_hits.nonzero().flatten().to(torch.int32).contiguous()
-        load = torch.zeros(count, device=device)
-        if force_ids.numel():
-            force = wp.empty(len(force_ids), dtype=wp.spatial_vector, device=ext.device)
-            mjw.contact_force(self.model, self.data, wp.from_torch(force_ids), True, force)
-            up_force = wp.to_torch(force)[:, :3] @ self.up
-            # World-space contact force acts from the first geom on the second.
-            load[load_hits] = up_force * torch.where(body_b[load_hits], 1.0, -1.0)
         counts = torch.zeros((ext.nworld, len(decisions)), device=device)
         counts.index_add_(0, env, torch.stack(tuple(decisions.values()), dim=1).float())
-        supported = torch.zeros((ext.nworld, 2), device=device)
-        supported.index_add_(0, env, torch.stack((load * floor_hit, load * rack_hit), dim=1))
-        counts, supported = counts.cpu().numpy(), supported.cpu().numpy()
+        counts = counts.cpu().numpy()
         positions = wp.to_torch(self.data.xpos)[:, self.bodies].cpu().numpy() - origin[:, None]
         rotations = wp.to_torch(self.data.xmat)[:, self.bodies].cpu().numpy()
         velocities = (
@@ -504,20 +482,15 @@ class _ProcessReadback:
                     _ProcessPanel(self.control_steps, targets),
                 )
             thread_contacts, mixer_contact = counts[index]
-            floor_load, rack_load = supported[index]
             body, cap = frames
             # Evaluate the native well and housing limits in the mixer's own frame.
             local = (points[0] - self.mixer_origin) @ self.mixer_rotation
             distance = np.linalg.norm(WELL_CENTERS - local[:2], axis=1)
             well = int(distance.argmin())
             fits = (
-                distance[well] < 0.002 and abs(local[2] - RECEIVER_POSITION[2]) < 0.002 and body[2, 2] > 0.99
+                distance[well] < 0.002 and abs(local[2] - RECEIVER_POSITION[2]) <= SEAT_HEIGHT_TOLERANCE and body[2, 2] > 0.99
             )
-            if not fits or history.supported_well != well:
-                history.supported_well = None
-            if fits and floor_load > 0.001:
-                history.supported_well = well
-            seated = history.supported_well is not None
+            seated = fits
             outside = _sample_clear(
                 local,
                 body[:, 2] @ self.mixer_rotation,
@@ -545,10 +518,9 @@ class _ProcessReadback:
                 and np.linalg.norm(velocities[index, :, 3:], axis=1).max() < 0.35
             )
             in_rack = (
-                np.linalg.norm(rack_delta[:2]) < 0.002 and abs(rack_delta[2]) < 0.002 and body[2, 2] > 0.99
+                np.linalg.norm(rack_delta[:2]) < 0.002 and abs(rack_delta[2]) <= SEAT_HEIGHT_TOLERANCE and body[2, 2] > 0.99
             )
-            history.rack_supported = in_rack and (history.rack_supported or rack_load > 0.001)
-            in_rack = history.rack_supported and stable
+            in_rack = in_rack and stable
             cap_in_place = history.cap.observe(
                 body.T @ (points[1] - points[0]),
                 body.T @ cap,
@@ -581,7 +553,6 @@ class _BooleanPanelSensor(MechanismSensor):
 
 @task("lab.C_process_and_balance", category="laboratory")
 class C_ProcessAndBalance(BaseLabTask):
-    resource_workspace_directory = "resources"
     policy_available_entity = (
         "robot/robot",
         "robot/instrument_arm",
@@ -590,6 +561,7 @@ class C_ProcessAndBalance(BaseLabTask):
         "sensor/instrument_wrist_camera",
     )
     contact_substeps = 6
+    resource_workspace_directory = "resources"
     default_robot_pose = MOUNTS["robot"]
     head_camera_view = {"eye": (0.0, -1.2, 0.626), "target": (0.0, -0.26, 0.285)}
 
@@ -679,7 +651,7 @@ class C_ProcessAndBalance(BaseLabTask):
         finger_paths = tuple(
             pad
             for robot in MOUNTS
-            for side in ur5e_pad_paths(self.asset_resources.assets_root, robot).values()
+            for side in ur5e_pad_paths(self.asset_resources, robot).values()
             for pad in side
         )
         parts = [

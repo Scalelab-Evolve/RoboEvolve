@@ -7,12 +7,15 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import torch
+from scipy.spatial import ConvexHull
 
 from plugin.check import Check
 from plugin.check.check import _select_observation
 from plugin.perception import gripper_opening
 from plugin.randomizer import Layout
+from plugin.tool.check import height_tolerance, stable_pose_window
 from roboevolve.utils.pose import Pose
 
 ASSETS = Path(__file__).resolve().parents[2] / "assets/objects"
@@ -22,10 +25,6 @@ COOKWARE_HEIGHT_TOLERANCE = 0.012
 COOKWARE_TILT_TOLERANCE = 0.15
 MAX_STABILITY_UPDATES = 20
 COOKWARE_SETTLE_STEPS = 20
-MAX_REST_SPEED = 0.04
-MAX_REST_ANGULAR_SPEED = 0.5
-BURNER_SURFACE = "room/Scene/model_LargeCabinet/body/E_body_146/E_Gasstoves_30/P_3159d4d9fa960d67"
-BOARD_SURFACE = "chopping_board/Board/E_Component96_1/P_4b58f0312118b0fb"
 COUNTER_SURFACE = "room/Scene/model_LargeCabinet/body/E_body_146/E_mesa_32/P_62f4450dde957457"
 
 
@@ -112,22 +111,19 @@ def optional_field(obs, key):
         return None
 
 
-def hands_clear(obs, centers):
-    """Check both ALOHA tool centers, independent of which arm did the work."""
-    clear = centers.new_ones(len(centers), dtype=torch.bool)
-    for arm in ("fl", "fr"):
-        wrist = optional_field(obs, f"robot/robot/link/{arm}_link6/pose")
-        if wrist is not None:
-            frame = Pose(wrist)
-            tcp = frame.p + 0.146 * frame.R[:, :, 0]
-            clear &= (tcp - centers).norm(dim=-1) > 0.12
-    return clear
-
-
-def supported(obs, sensor):
-    """The filter on this sensor selects only the intended support surface."""
-    points = obs.read(f"sensor/{sensor}/contact_pos_w")
-    return points.isfinite().all(-1).flatten(1).any(-1)
+def finger_pad_points(obs):
+    """Three samples per inner ALOHA finger pad in environment coordinates."""
+    fingers = Pose(torch.stack([
+        obs.read(f"robot/robot/link/{arm}_link{i}/pose")
+        for arm in ("fl", "fr") for i in (7, 8)
+    ], dim=1))
+    # Inner pad faces from the mobile ALOHA collision meshes, mirrored on link8.
+    pad = fingers.p.new_tensor([[.040, -.022, 0], [.055, -.025, 0], [.070, -.025, 0]])
+    side = fingers.p.new_tensor([1, -1, 1, -1])
+    pads = pad.expand(4, -1, -1).clone()
+    pads[:, :, 1] *= side[:, None]
+    points = fingers.p[:, :, None] + pads @ fingers.R.transpose(-1, -2)
+    return points.flatten(1, 2)
 
 
 def touching_fingers(obs, name):
@@ -137,67 +133,13 @@ def touching_fingers(obs, name):
     return points.isfinite().all(-1).flatten(1).any(-1)
 
 
-def hold_steps(seconds, dt, stride):
-    """Convert a duration to physics steps, capped at 20 observation updates."""
-    return min(math.ceil(seconds / dt), MAX_STABILITY_UPDATES * stride)
+def hold_steps(seconds, control_dt):
+    """Number of sampled control intervals needed to cover an explicit duration."""
+    return min(math.ceil(seconds / control_dt), MAX_STABILITY_UPDATES)
 
 
-def stable_poses(obs, poses, valid, history, *, steps=20, dt=1 / 60, distance=0.002,
-                 alignment=0.9998, updates=False, rolling=False):
-    """Check consecutive poses [env, body, xyz+xyzw], including finite-difference speeds."""
-    clock = obs.metadata
-    step = int(clock.get("physics_step", clock.get("revision", 0)))
-    stride = max(1, round(clock.get("control_dt", dt) / dt)) if "physics_step" in clock else 1
-    window = min(MAX_STABILITY_UPDATES, steps if updates else math.ceil(steps / stride))
-    result = []
-    for i, env in enumerate(obs.env_ids):
-        key = clock["world_id"], env
-        pose = poses[i]
-        if not valid[i] or not pose.isfinite().all() or (pose[:, 3:].norm(dim=-1) - 1).abs().amax() > 0.001:
-            history.pop(key, None)
-            result.append(False)
-            continue
-        initial = pose[None] if rolling else pose
-        start, last, count, anchor, previous = history.get(key, (step, step, 0, initial, pose))
-        delta = step - last
-        elapsed = max(1, delta) * dt
-        moved = (pose[:, :3] - anchor[..., :3]).norm(dim=-1).amax() > distance
-        rotated = (pose[:, 3:] * anchor[..., 3:]).sum(-1).abs().amin() < alignment
-        fast = (pose[:, :3] - previous[:, :3]).norm(dim=-1).amax() > MAX_REST_SPEED * elapsed
-        spinning = (pose[:, 3:] * previous[:, 3:]).sum(-1).abs().amin() < math.cos(MAX_REST_ANGULAR_SPEED * elapsed / 2)
-        if delta not in (0, stride) or moved or rotated or fast or spinning:
-            start, count, anchor = step, 0, initial
-        elif delta:
-            count = min(count + 1, MAX_STABILITY_UPDATES)
-            if rolling:
-                # Compare each new pose with every sample in the hold interval.
-                # An older pose must not reset an already settled window.
-                anchor = torch.cat((anchor, initial))[-window:]
-        history[key] = start, step, count, anchor.clone(), pose.clone()
-        result.append(count >= MAX_STABILITY_UPDATES or (count if updates else step - start) >= steps)
-    return result
-
-
-def contacts_on_opposite_pot_handles(obs, name, pose, *, radius, x_limit, y_limit, z_limits):
-    """Require at least one pad per hand on opposite, exposed handles."""
-    sensor = f"sensor/{name}_fingers"
-    points = optional_field(obs, f"{sensor}/contact_pos_w")
-    if points is None or not points.isfinite().all(-1).any():
-        return pose.new_zeros(len(pose), dtype=torch.bool)
-    points = points.reshape(len(pose), 4, 3)
-    origin = obs.read(f"{sensor}/pos_w").reshape(len(pose), 1, 3)
-    local = (points - origin) @ Pose(pose).R
-    x, y, z = local.unbind(-1)
-    on_handle = (
-        (local[..., :2].norm(dim=-1) > radius)
-        & (x.abs() < x_limit)
-        & (y.abs() < y_limit)
-        & (z > z_limits[0])
-        & (z < z_limits[1])
-    )
-    positive = (on_handle & (y > 0)).reshape(-1, 2, 2).any(dim=-1)
-    negative = (on_handle & (y < 0)).reshape(-1, 2, 2).any(dim=-1)
-    return (positive[:, 0] & negative[:, 1]) | (negative[:, 0] & positive[:, 1])
+def stable_poses(obs, poses, valid, history, *, steps=20):
+    return stable_pose_window(obs, poses, valid, history, steps=steps)
 
 
 def cookware_released(obs, name):
@@ -289,20 +231,39 @@ ITEMS = ("pepper", "spice_packet", "trash_roll")
 ISLAND = ASSETS / "articulation/kitchen"
 
 
-ISLAND_SURFACE = "room/Scene/model_cupboard/E_body_2/P_30656fbe40f796c9"
 TABLE_BOUNDS = ((-2.6304, 1.4345), (-0.4262, 2.2345))
 RESTING_ORIENTATION = {"pepper": "upright with the lid up", "spice_packet": "flat", "trash_roll": "on its side"}
 
 
-def countertop_placement(task, obs, names, *, pad_sensors=False):
-    """Check the target's full footprint and support in the authored object frame."""
+def solid_hull_center(hull):
+    """Estimate the COM of a uniform solid hull, independent of face winding."""
+    origin = hull.points.mean(axis=0)
+    faces = hull.points[hull.simplices]
+    volumes = np.abs(np.linalg.det(faces - origin))
+    center = np.average((faces.sum(axis=1) + origin) / 4, weights=volumes, axis=0)
+    return torch.tensor(center, dtype=torch.float32)
+
+
+def drawer_item_geometry(directory, names, scales=None):
+    sizes, centers = {}, {}
+    for name in names:
+        metadata = json.loads((directory / name / "metadata.json").read_text())
+        scale = scales[name] if scales is not None else 1.0
+        sizes[name] = tuple(size * scale for size in metadata["size"])
+        # The packet and roll use a centered box and cylinder respectively.
+        vertices = metadata.get("convex_vertices")
+        centers[name] = solid_hull_center(ConvexHull(vertices)) * scale if vertices else torch.zeros(3)
+    return sizes, centers
+
+
+def countertop_placement(task, obs, names):
+    """Check footprint, resting pose and separation from all four fingers."""
     poses = torch.stack([obs.read(f"actor/{name}/pose")[i] for i, name in enumerate(names)])
     rotations = Pose(poses).R
     half = poses.new_tensor([task.sizes[name] for name in names]) / 2
     extent = (rotations.abs() @ half[..., None]).squeeze(-1)
     lo, hi = poses.new_tensor(TABLE_BOUNDS)
     valid = ((poses[:, :2] - extent[:, :2] > lo) & (poses[:, :2] + extent[:, :2] < hi)).all(-1)
-    valid &= hands_clear(obs, poses[:, :3])
     for i, name in enumerate(names):
         z = rotations[i, 2]
         height = extent[i, 2]
@@ -313,12 +274,16 @@ def countertop_placement(task, obs, names, *, pad_sensors=False):
         else:
             up = z[2] if name == "pepper" else z[2].abs()
             valid[i] &= up > math.cos(math.radians(10))
-        valid[i] &= (poses[i, 2] - height - task.table_height).abs() < 0.004
-        if valid[i]:
-            valid[i] &= supported(obs, f"{name}_island")[i]
-            if pad_sensors:
-                valid[i] &= ~touching_fingers(obs, name)[i]
+        valid[i] &= (poses[i, 2] - height - task.table_height).abs() <= height_tolerance(height, .010) + 1e-7
+        contacts = obs.read(f"sensor/{name}_fingers/contact_pos_w")[i]
+        valid[i] &= ~contacts.isfinite().all(-1).any()
+    offsets = torch.stack([task.centers[name] for name in names]).to(poses)
+    poses[:, :3] += (rotations @ offsets[..., None]).squeeze(-1)
     return poses, valid
+
+
+def stable_countertop_placement(obs, poses, valid, history):
+    return stable_pose_window(obs, poses, valid, history, steps=20, distance=0.010, angle_deg=1.0)
 
 
 def drawers_shut(obs, indices):

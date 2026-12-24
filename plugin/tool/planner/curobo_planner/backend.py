@@ -59,7 +59,7 @@ class FakeCuroboBackend:
             start = tuple(by_name[name] for name in self.joint_names)
         else:
             start = request.qpos
-        values = request.metadata.get("fake_target_qpos")
+        values = request.target_joints or request.metadata.get("fake_target_qpos")
         if values is None:
             return _fail("unsupported_target", "fake backend requires metadata.fake_target_qpos")
         try:
@@ -298,6 +298,8 @@ class CuroboV2Backend:
         if any((r.group, r.dt, r.max_attempts, r.world) !=
                (first.group, first.dt, first.max_attempts, first.world) for r in requests):
             raise ValueError("batch must share group, dt, attempts and collision world")
+        if any((r.target_joints is None) != (first.target_joints is None) for r in requests):
+            raise ValueError("Cannot mix joint and pose goals in a native batch")
         if self.closed:
             return tuple(_fail("closed", "planner backend is closed") for _ in requests)
         if not math.isclose(first.dt, self._dt, rel_tol=1e-7, abs_tol=1e-9):
@@ -342,7 +344,8 @@ class CuroboV2Backend:
         for offset in range(0, len(rows), self.batch_size):
             chunk = rows[offset:offset + self.batch_size]
             padded = chunk + [chunk[-1]] * (self.batch_size - len(chunk))
-            diagnostics = {"planning_stage": "native_pose", "attempt_limit": max_attempts}
+            joint_goal = chunk[0][1].target_joints is not None
+            diagnostics = {"planning_stage": "native_cspace" if joint_goal else "native_pose", "attempt_limit": max_attempts}
             try:
                 start, target = self._inputs(padded)
                 backend_options = getattr(self, "config", {}).get("options", {})
@@ -358,7 +361,16 @@ class CuroboV2Backend:
                     if name in backend_options:
                         plan_options[name] = (bool(backend_options[name])
                                               if name == "use_implicit_goal" else backend_options[name])
-                result = self._native.plan_pose(target, start, **plan_options)
+                if joint_goal:
+                    result = self._native.plan_cspace(target, start, **{
+                        k: plan_options[k] for k in ("max_attempts", "enable_graph_attempt", "finetune_attempts")
+                        if k in plan_options})
+                    if result is None:
+                        for index, *_ in chunk:
+                            responses[index] = _fail("no_solution", "No valid joint path", **diagnostics)
+                        continue
+                else:
+                    result = self._native.plan_pose(target, start, **plan_options)
                 if result is None:
                     for index, *_ in chunk:
                         responses[index] = _fail("ik_failed", "cuRobo found no IK solution within the attempt budget",
@@ -516,6 +528,10 @@ class CuroboV2Backend:
         if callable(reorder):
             start = reorder(native_names)
         frames = getattr(self, 'tool_frames', (self.tool_frame,))
+        if rows[0][1].target_joints is not None:
+            goal = self._JointState.from_position(tensor([v[1].target_joints for v in rows]),
+                                                  joint_names=list(self.joint_names))
+            return start, goal.reorder(native_names)
         targets = [v[1].targets(frames) for v in rows]
         goals = {frame: self._Pose(position=tensor([row[frame].position for row in targets]),
                                   quaternion=tensor([row[frame].quaternion for row in targets]))

@@ -10,9 +10,18 @@ from plugin.check import FINISH, Check
 from task.registry import task
 
 from .common import (
-    BaseSupermarketTask, DEPTHS, LANES, SHELF_POSTURE, SHELF_ROBOT_POSE, ShelfEpisode,
-    ShelfObservations, TRAIN_HEIGHTS, add_shelf_stock, configure_shelf, declare_shelf_contacts,
-    grid_cells, milestone, reachable, rice, sample_dates, settled_states, stock_grid,
+    DEPTHS, TRAIN_HEIGHTS, SHELF_SPAWN_GAP,
+    reachable, SHELF_POSTURE,
+    LANES,
+    ShelfEpisode,
+    BaseSupermarketTask, SHELF_ROBOT_POSE, ShelfObservations,
+    configure_shelf, declare_shelf_contacts, add_shelf_stock,
+    grid_cells,
+    milestone,
+    rice,
+    sample_dates,
+    settled_states,
+    stock_grid,
     upright_goods,
 )
 
@@ -118,7 +127,7 @@ class B_RotateShelfStock(BaseSupermarketTask):
 
     def all_bags_upright(self, obs):
         poses, homes = self.shelf.product_poses(obs, tuple(self.products))
-        return upright_goods(poses, homes[..., 2], min_up=self.protection_up, drop=.008).all(-1)
+        return upright_goods(poses, homes[..., 2] - SHELF_SPAWN_GAP, min_up=self.protection_up, drop=.008).all(-1)
 
     def arrangement(self, poses, homes):
         front_slots = homes[..., 0] > ROW_BOUNDARY
@@ -128,13 +137,17 @@ class B_RotateShelfStock(BaseSupermarketTask):
         # Each exchange fills a front slot with an older bag and a rear slot with a newer bag.
         initial_pairs = front_slots[:, :2].sum(dim=1)
         pairs = torch.minimum(front, rear)
-        seated = ((poses[..., 2] - homes[..., 2]).abs() <= .010).all(-1)
+        seated = ((poses[..., 2] - homes[..., 2] + SHELF_SPAWN_GAP).abs() <= .010 + 1e-7).all(-1)
         return pairs, initial_pairs, (pairs == 2) & seated
+
+    def fingers_clear(self, obs):
+        pads = torch.stack([self.shelf.contacts(obs, name)[0] for name in DATED_BAGS], dim=1)
+        return ~pads.flatten(1).any(1)
 
     def rotate(self, obs):
         poses, homes = self.shelf.product_poses(obs, DATED_BAGS)
         pairs, initial_pairs, arranged = self.arrangement(poses, homes)
-        states = settled_states(obs, arranged, poses, self.settling, "arrange")
+        states = settled_states(obs, arranged & self.fingers_clear(obs), poses, self.settling, "arrange")
         return ["settle" if state == "arrange" and placed == 2 else
                 "one_exchange" if state == "arrange" and placed > initial else state
                 for state, placed, initial in zip(states, pairs, initial_pairs)]
@@ -142,7 +155,7 @@ class B_RotateShelfStock(BaseSupermarketTask):
     def stable_and_protected(self, obs):
         poses, homes = self.shelf.product_poses(obs, DATED_BAGS)
         _, _, arranged = self.arrangement(poses, homes)
-        return arranged & self.all_bags_upright(obs)
+        return arranged & self.fingers_clear(obs) & self.all_bags_upright(obs)
 
     @cached_property
     def check(self):

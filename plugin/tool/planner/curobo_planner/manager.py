@@ -136,7 +136,7 @@ class CuroboPlannerManager:
             signature = None if request.world is None else request.world.signature
             limits = ([request.metadata.get('max_velocity'), request.metadata.get('max_acceleration')]
                       if 'cartesian_path' in request.metadata else None)
-            worlds.setdefault((signature, json.dumps(limits)), []).append((index, request))
+            worlds.setdefault((signature, json.dumps(limits), request.target_joints is not None), []).append((index, request))
         if len(worlds) > 1:
             output = [None] * len(requests)
             for batch in worlds.values():
@@ -149,7 +149,10 @@ class CuroboPlannerManager:
                 first.group, first.dt, first.max_attempts, first.world
             ):
                 raise ValueError("batch must share control group, dt, attempts and collision world")
-            request.targets(binding.tool_frames)
+            if request.target_joints is None:
+                request.targets(binding.tool_frames)
+            elif len(request.target_joints) != len(binding.joint_names):
+                raise ValueError("target_joints must match the control group width")
         path_limits = ([first.metadata.get('max_velocity'), first.metadata.get('max_acceleration')]
                        if 'cartesian_path' in first.metadata else None)
         name = self._service_for(binding, first.dt, (first.world or {}).get("id"), path_limits=path_limits)

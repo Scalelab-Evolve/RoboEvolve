@@ -190,7 +190,6 @@ class _Transfer:
     reference_stroke: float = 0.0
     motion: Tightening = field(default_factory=Tightening)
     ever_sealed: bool = False
-    supported_slots: dict = field(default_factory=dict)
     sealed: bool = False
     balanced_elapsed: float = 0.0
     spin_elapsed: float = 0.0
@@ -223,7 +222,7 @@ class _Transfer:
             self.removed = True
 
     def pipette(self, index, receiver, local_tip, stroke, on_rack, surfaces=None):
-        if not self.removed or self.invalid or self.dispensed:
+        if not self.removed or self.invalid or self.dispensed or not np.isfinite(stroke):
             return
         radial = np.linalg.norm(local_tip[:, :2], axis=1)
         z = local_tip[:, 2]
@@ -251,9 +250,7 @@ class _Transfer:
             return
         self.reference_stroke = min(self.reference_stroke, stroke)
         self.tip_clear |= z[index] >= MOUTH_Z + 0.004
-        if not self.tip_clear:
-            return
-        if not inside[receiver] or not on_rack:
+        if not self.tip_clear or not inside[receiver] or not on_rack:
             if stroke - self.reference_stroke >= DOSE_STROKE:
                 self.invalid = True
             return
@@ -288,13 +285,6 @@ class _Transfer:
     @property
     def seal_turn(self):
         return -self.motion.turn
-
-    def supported_slot(self, tube, slot, supported):
-        if slot < 0 or self.supported_slots.get(tube) != slot:
-            self.supported_slots.pop(tube, None)
-        if slot >= 0 and supported:
-            self.supported_slots[tube] = slot
-        return self.supported_slots.get(tube, -1)
 
     def centrifuge(self, dt, balanced, locked, force, events, velocity):
         self.balanced_elapsed = self.balanced_elapsed + dt if balanced else 0.0
@@ -559,7 +549,6 @@ class _Rotor(ArticulationActor):
 
 @task("lab.C_transfer_cycler_to_centrifuge", category="laboratory")
 class C_TransferCyclerToCentrifuge(BaseLabTask):
-    resource_workspace_directory = "resources"
     """One timed cycler opening, one rack-to-rotor receiver, and a preloaded 5430."""
 
     policy_available_entity = (
@@ -573,6 +562,7 @@ class C_TransferCyclerToCentrifuge(BaseLabTask):
     )
     contact_substeps = 6
 
+    resource_workspace_directory = "resources"
 
     def __init__(
         self,
@@ -700,7 +690,7 @@ class C_TransferCyclerToCentrifuge(BaseLabTask):
         self.pads = [
             path
             for name in mounts
-            for side in ur5e_pad_paths(self.asset_resources.assets_root, name).values()
+            for side in ur5e_pad_paths(self.asset_resources, name).values()
             for path in side
         ]
 
@@ -727,12 +717,12 @@ class C_TransferCyclerToCentrifuge(BaseLabTask):
         self.cfg.observation_keys.append("sensor/*/rgb")
 
     def _cycler(self):
-        from pxr import Usd, UsdGeom
+        from pxr import UsdGeom
 
         info = self.asset_resources.describe_actor("articulation", "autobio_thermal_cycler/1p5ml_4well")
         meta = info.metadata
         wells = meta["microtube_wells"]
-        stage = Usd.Stage.Open(str(info.path / "object.usd"))
+        stage = self.asset_resources.source_stage(info.path / "object.usd")
         frame = stage.GetPrimAtPath(meta["source_prim_path"] + "/" + wells["frame"])
         local = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(frame)).T
         local_seats = np.c_[wells["seat_positions"], np.ones(4)]
@@ -1006,7 +996,7 @@ class C_TransferCyclerToCentrifuge(BaseLabTask):
         bottom -= 0.00535 * np.sqrt(np.maximum(0.0, 1.0 - selected_up[:, 2] ** 2))
         relative = (selected_position - self.cycler_pose[:3]) @ self.cycler_rotation
         outside = (
-            (bottom > self.cycler_rim + 0.021) | (abs(relative[:, 0]) > 0.183) | (abs(relative[:, 1]) > 0.223)
+            (bottom > self.cycler_rim) | (abs(relative[:, 0]) > 0.183) | (abs(relative[:, 1]) > 0.223)
         ) & ~contacts[:, 1, self.source]
 
         q = rotor.get_qpos().cpu().numpy()
@@ -1076,7 +1066,7 @@ class C_TransferCyclerToCentrifuge(BaseLabTask):
             state.cap(body[env, receiver], cap[env, receiver - 4], threads[env, receiver - 4])
 
             load = [
-                state.supported_slot(i, int(slots[env, i]), contacts[env, 0, i])
+                int(slots[env, i])
                 for i in (receiver, *range(len(TUBE_NAMES), slots.shape[1]))
             ]
             protected = seated[env, np.arange(4) != self.source].all()
@@ -1114,7 +1104,14 @@ class C_TransferCyclerToCentrifuge(BaseLabTask):
         for env in observation.env_ids:
             state = self.transfers[env]
             balanced = state.balanced_elapsed + 1e-8 >= SETTLING_TIME
-            scores.append(20 * state.removed + 30 * state.dispensed + 20 * state.ever_sealed + 20 * balanced)
+            scores.append(
+                10 * (state.lid_opened_at is not None)
+                + 10 * state.removed
+                + 15 * (state.loaded or state.dispensed)
+                + 15 * state.dispensed
+                + 20 * state.ever_sealed
+                + 20 * balanced
+            )
         return scores
 
     def _finished(self, observation):

@@ -2,12 +2,14 @@
 
 from functools import cached_property
 
+import numpy as np
+import shapely
 import torch
 
 from plugin.randomizer import EpisodeRandomizer, episode_ids_for_world
-from task.base_task import ALOHA_POLICY_KEYS, BaseTask, TaskCfg
+from task.base_task import BaseTask, TaskCfg
 
-from .common import ASSETS, BURNER_SURFACE, KitchenLayoutSampler
+from .common import ASSETS, COUNTER_SURFACE, KitchenLayoutSampler
 
 
 class BaseKitchenTask(BaseTask):
@@ -15,12 +17,39 @@ class BaseKitchenTask(BaseTask):
 
     exam_score_from_progress = True
     success_criteria_version = "kitchen_live_v2"
-    default_policy_keys = ALOHA_POLICY_KEYS
 
     room_asset = ASSETS / "articulation/kitchen/prepared/object.usda"
     chopping_board_asset = ASSETS / "rigid/kitchen/chopping_board/object.usda"
     include_chopping_board = True
     robot_pose = (0.0, 0.9, 0.015, 0.0, 0.0, -0.7071067811865476, 0.7071067811865476)
+
+    def top_surface(self, path, prim=None):
+        from pxr import Usd, UsdGeom
+
+        from roboevolve.utils.usd_structure import schema_prims
+
+        resources = getattr(self, "asset_resources", None)
+        stage = resources.source_stage(path) if resources else Usd.Stage.Open(str(path))
+        if prim is None:
+            mesh = UsdGeom.Mesh(next(schema_prims(stage.GetPseudoRoot(), UsdGeom.Mesh)))
+        else:
+            mesh = UsdGeom.Mesh(stage.GetPrimAtPath(stage.GetDefaultPrim().GetPath().AppendPath(prim)))
+        transform = np.asarray(mesh.ComputeLocalToWorldTransform(Usd.TimeCode.Default()))
+        xyz = np.asarray(mesh.GetPointsAttr().Get()) @ transform[:3, :3] + transform[3, :3]
+        faces = xyz[np.asarray(mesh.GetFaceVertexIndicesAttr().Get()).reshape(-1, 3)]
+        top = faces[faces[:, :, 2].min(axis=1) >= xyz[:, 2].max() - 0.0001]
+        return shapely.union_all(shapely.polygons(top[:, :, :2]))
+
+    @cached_property
+    def counter_top_polygon(self):
+        surface = self.top_surface(self.room_asset, COUNTER_SURFACE.split("/", 1)[1])
+        shapely.prepare(surface)
+        return surface
+
+    def over_counter(self, points):
+        xy = points[:, :2].detach().cpu().numpy()
+        inside = shapely.intersects_xy(self.counter_top_polygon, xy[:, 0], xy[:, 1])
+        return torch.as_tensor(inside, device=points.device)
 
     def __init__(
         self, *, include_sensors=False, robot_name="aloha-agilex-mobile", robot_pose=None, seed=None
@@ -84,6 +113,17 @@ class BaseKitchenTask(BaseTask):
         layout.robot_poses["robot"] = (x + rng.uniform(-dx, dx), y + rng.uniform(-dy, dy), *rest)
 
 
+    def spawn_pose(self, env):
+        if self._explicit_spawn:
+            return self.robot_pose
+        if hasattr(self, "_spawn_poses"):
+            return self._spawn_poses[env]
+        if hasattr(self, "episode_randomizer"):
+            if self.episodes[env] is None:
+                raise RuntimeError("Kitchen layout has not been prepared")
+            return self.robot_pose
+        return self.preview(env)[1]
+
     def apply_layout(self, session, plan):
         result = super().apply_layout(session, plan)
         if result and self._build_view is not None and "robot" in plan.robot_poses:
@@ -112,16 +152,6 @@ class BaseKitchenTask(BaseTask):
             self._declare_review_camera()
 
     review_view = ((0.0, 0.99, 1.81), (0.0, 0.04, 0.81))
-    policy_available_entity = ()
-
-    @property
-    def policy_available_keys(self):
-        def allowed(field):
-            entity = "robot/robot" if field.startswith("view/") else "/".join(field.split("/", 2)[:2])
-            return entity in self.policy_available_entity
-
-        return tuple(field for field in super().policy_available_keys if allowed(field))
-
     def _declare_review_camera(self):
         from isaaclab.sensors import CameraCfg
         from isaaclab.sim import PinholeCameraCfg
@@ -174,10 +204,9 @@ class BaseKitchenTask(BaseTask):
             )
         )
 
-    def track_pot_grasp(self, name):
+    def track_finger_contacts(self, name, *, track_pose=False):
         pads = [f"robot/Embodies/aloha_agilex/Links/{arm}_link{i}" for arm in ("fl", "fr") for i in (7, 8)]
-        self.contact_sensor(f"{name}_fingers", name, pads, track_pose=True)
-        self.contact_sensor(f"{name}_burner", name, [BURNER_SURFACE])
+        self.contact_sensor(f"{name}_fingers", name, pads, track_pose=track_pose)
 
     def configure_world(self, cfg):
         # Creator and collection pass their resolved world seed here.

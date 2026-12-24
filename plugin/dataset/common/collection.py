@@ -119,7 +119,7 @@ class DatasetCollection:
                 for key in self.keys:
                     if key.startswith("sensor/") and key.endswith("/rgb"):
                         rgb = images[key.split("/")[1]]["rgb"]
-                        data[key] = rgb.clone() if indices is None else rgb[list(indices)]
+                        data[key] = rgb.to("cpu", copy=True) if indices is None else rgb[list(indices)].cpu()
             if on_frame is not None:
                 on_frame(data)
             return self._write(frame, data, meta)

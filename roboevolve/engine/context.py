@@ -21,13 +21,17 @@ class EngineContext:
         physics = bind_isaaclab_physics(sim, scene, physics_dt=physics_dt, decimation=decimation)
         context = cls(physics)
         geometry_writer = None
-        def prepare_capture():
+        def prepare_capture(env_ids=None):
             nonlocal geometry_writer
             if context.particle_systems:
                 from .renderer._isaaclab.geometry import USDGeometryWriter
                 if geometry_writer is None:
                     geometry_writer = USDGeometryWriter(sim.stage)
-                geometry_writer.write(context.fabric.read())
+                frame = context.fabric.read()
+                if env_ids is None:
+                    geometry_writer.write(frame)
+                else:
+                    geometry_writer.write(frame, env_ids=env_ids)
         def render_frame():
             prepare_capture()
             return sim.render()
@@ -93,10 +97,10 @@ class EngineContext:
         if self._render_frame is not None:
             return self._render_frame()
 
-    def prepare_capture(self):
+    def prepare_capture(self, *, env_ids=None):
         """Publish dynamic geometry on the scene thread before taking a snapshot."""
         if self._prepare_capture is not None:
-            self._prepare_capture()
+            self._prepare_capture(env_ids=env_ids)
 
     def capture(self, renderer, requests, *, physics_step_count: int = 0):
         """Sample images without advancing physics or refreshing other frontends."""

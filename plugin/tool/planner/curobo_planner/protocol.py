@@ -190,13 +190,14 @@ class Trajectory:
 class PlanRequest:
     group: str
     qpos: tuple[float, ...]
-    target_frame: TargetFrame | Mapping[str, TargetFrame]
+    target_frame: TargetFrame | Mapping[str, TargetFrame] | None = None
     qpos_joint_names: tuple[str, ...] | None = None
     max_attempts: int = 10
     dt: float = 0.01
     world: Mapping[str, Any] | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
     version: int = PROTOCOL_VERSION
+    target_joints: tuple[float, ...] | None = None
 
     def __post_init__(self) -> None:
         if type(self.version) is not int or self.version != PROTOCOL_VERSION:
@@ -206,7 +207,13 @@ class PlanRequest:
         object.__setattr__(self, "group", self.group.strip())
         object.__setattr__(self, "qpos", _vector(self.qpos, None, "qpos"))
         target = self.target_frame
-        if isinstance(target, Mapping) and "position" not in target and "translation" not in target:
+        if (target is None) == (self.target_joints is None):
+            raise ValueError("Specify exactly one of target_frame and target_joints")
+        if self.target_joints is not None:
+            if self.metadata.get("ik_only") or "cartesian_path" in self.metadata:
+                raise ValueError("Joint goals cannot be combined with IK or waypoints")
+            object.__setattr__(self, "target_joints", _vector(self.target_joints, None, "target_joints"))
+        elif isinstance(target, Mapping) and "position" not in target and "translation" not in target:
             if not target or any(not isinstance(k, str) or not k.strip() for k in target):
                 raise ValueError("multi-tool targets require nonempty frame names")
             target = {k: TargetFrame.from_value(v) for k, v in target.items()}
@@ -229,7 +236,13 @@ class PlanRequest:
         object.__setattr__(self, "metadata", _json(self.metadata))
 
     def to_dict(self) -> dict[str, Any]:
-        result: dict[str, Any] = {"version": self.version, "group": self.group, "qpos": list(self.qpos), "target_frame": ({k: v.to_dict() for k, v in self.target_frame.items()} if isinstance(self.target_frame, Mapping) else self.target_frame.to_dict()), "max_attempts": self.max_attempts, "dt": self.dt, "metadata": dict(self.metadata)}
+        result = {"version": self.version, "group": self.group, "qpos": list(self.qpos),
+                  "max_attempts": self.max_attempts, "dt": self.dt, "metadata": dict(self.metadata)}
+        if self.target_joints is not None:
+            result["target_joints"] = list(self.target_joints)
+        else:
+            result["target_frame"] = ({k: v.to_dict() for k, v in self.target_frame.items()}
+                                      if isinstance(self.target_frame, Mapping) else self.target_frame.to_dict())
         if self.qpos_joint_names is not None:
             result["qpos_joint_names"] = list(self.qpos_joint_names)
         if self.world is not None:
@@ -244,7 +257,7 @@ class PlanRequest:
         attempts = value.get("max_attempts", 10)
         if type(attempts) is not int:
             raise TypeError("max_attempts must be an integer")
-        return cls(group=value["group"], qpos=value["qpos"], target_frame=value["target_frame"], qpos_joint_names=value.get("qpos_joint_names"), max_attempts=attempts, dt=float(value.get("dt", 0.01)), world=value.get("world"), metadata=value.get("metadata", {}), version=version)
+        return cls(group=value["group"], qpos=value["qpos"], target_frame=value.get("target_frame"), target_joints=value.get("target_joints"), qpos_joint_names=value.get("qpos_joint_names"), max_attempts=attempts, dt=float(value.get("dt", 0.01)), world=value.get("world"), metadata=value.get("metadata", {}), version=version)
 
     def targets(self, frames):
         frames = tuple(frames)

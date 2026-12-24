@@ -741,6 +741,13 @@ class BaseScene(ManagerBasedEnv):
             if "evolve_background" in vars(self.cfg.events):
                 raise ValueError("events.evolve_background is reserved for Gaussian rendering")
             self.cfg.events.evolve_background = EventTermCfg(func=_bind_background_scene,mode="prestartup")
+        from roboevolve.engine.physics.physx import PhysXPhysics
+        if hasattr(self.cfg.sim.physics, "gpu_max_rigid_patch_count"):
+            PhysXPhysics.bind_resources(self.sim, self.layout_manager)
+            PhysXPhysics.size_gpu_buffers(
+                self.cfg.sim, num_envs=self.cfg.scene.num_envs,
+                actors_per_env=len(self.actor_manager.configs()), stage=get_current_stage(),
+            )
         super()._init_sim()
         self.background_manager.bind_scene(self.scene)
         if background and background.get("hide_ground", False):
@@ -999,7 +1006,8 @@ class BaseScene(ManagerBasedEnv):
         visuals = self.env_builder.scene_layout.visuals
         if visuals:
             from roboevolve.scene.layout.utils.visuals import apply_visuals
-            apply_visuals(self.scene.stage, self.scene.env_prim_paths, range(self.cfg.scene.num_envs), visuals)
+            apply_visuals(self.scene.stage, self.scene.env_prim_paths, range(self.cfg.scene.num_envs),
+                          visuals, resources=self.layout_manager)
         # Native scene objects and their cross-environment buffers now exist.
         # Managers already hold the cfgs registered by EnvBuilder; initialize
         # only binds those cfgs to the native scene views.

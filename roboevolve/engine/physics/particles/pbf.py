@@ -1,4 +1,4 @@
-"""GPU position-based liquid in a single local scene with moving mesh boundaries."""
+"""GPU position-based liquid in independent local scenes with moving mesh boundaries."""
 
 import math
 
@@ -76,11 +76,12 @@ def _interpolate(
 
 @wp.func
 def _contact(
-    p: wp.vec3, bodies: wp.array(dtype=wp.transform), fields: wp.array(dtype=DistanceField), radius: float
+    p: wp.vec3, bodies: wp.array(dtype=wp.transform), fields: wp.array(dtype=DistanceField),
+    radius: float, base: int,
 ):
     pos = p
     for i in range(fields.shape[0]):
-        t = bodies[i]
+        t = bodies[base + i]
         local = wp.transform_point(wp.transform_inverse(t), pos)
         delta = _project(fields[i], local, radius)
         pos += wp.transform_vector(t, delta)
@@ -96,17 +97,17 @@ def _settle(
 ):
     i = wp.tid()
     p = x[i]
-    corrected = _contact(p, bodies, fields, radius)
+    corrected = _contact(p, bodies, fields, radius, 0)
     # A fill sampled only against the source can overlap a second solid.
     # Resolve intersecting contacts before integration instead of accelerating
     # a trapped particle through a wall on the first substep.
     if (
-        wp.length(_contact(corrected, bodies, fields, radius) - corrected) > radius * 0.1
+        wp.length(_contact(corrected, bodies, fields, radius, 0) - corrected) > radius * 0.1
         or wp.length(corrected - p) > radius
     ):
         for k in range(1, 41):
             candidate = p + wp.vec3(0.0, 0.0, radius * float(k))
-            if wp.length(_contact(candidate, bodies, fields, radius) - candidate) < radius * 0.01:
+            if wp.length(_contact(candidate, bodies, fields, radius, 0) - candidate) < radius * 0.01:
                 corrected = candidate
                 break
     x[i] = corrected
@@ -123,23 +124,26 @@ def _predict(
     predicted: wp.array(dtype=wp.vec3),
     previous: wp.array(dtype=wp.transform),
     viscosity: float,
+    groups: wp.array(dtype=int),
 ):
     i = wp.tid()
+    base = groups[i] * fields.shape[0]
     velocity = v[i]
     for j in range(fields.shape[0]):
-        local = wp.transform_point(wp.transform_inverse(previous[j]), x[i])
+        local = wp.transform_point(wp.transform_inverse(previous[base + j]), x[i])
         offset = _project(fields[j], local, radius * 3.0)
         depth = wp.length(offset)
         if depth > 0.0:
-            wall = (wp.transform_point(bodies[j], local) - x[i]) / dt
+            wall = (wp.transform_point(bodies[base + j], local) - x[i]) / dt
             velocity = wp.lerp(velocity, wall, viscosity * wp.min(1.0, depth / (2.0 * radius)))
     p = x[i] + dt * (velocity + wp.vec3(0.0, 0.0, -9.81 * dt))
-    predicted[i] = _contact(p, bodies, fields, radius)
+    predicted[i] = _contact(p, bodies, fields, radius, base)
 
 
 @wp.kernel(enable_backward=False)
 def _multipliers(
-    grid: wp.uint64, points: wp.array(dtype=wp.vec3), spacing: float, rest: float, multiplier: wp.array(dtype=float)
+    grid: wp.uint64, points: wp.array(dtype=wp.vec3), spacing: float, rest: float, multiplier: wp.array(dtype=float),
+    groups: wp.array(dtype=int),
 ):
     # Poly6 in units of the original sample pitch. Support radius is two pitches.
     i = wp.hash_grid_point_id(grid, wp.tid())
@@ -147,7 +151,7 @@ def _multipliers(
     density = float(1.0)
     norm_sq = float(0.0)
     total = wp.vec3(0.0)
-    query = wp.hash_grid_query(grid, p, spacing * 2.0)
+    query = wp.hash_grid_query(grid, p, spacing * 2.0, groups[i])
     j = int(0)
     while wp.hash_grid_query_next(query, j):
         if j != i:
@@ -172,11 +176,12 @@ def _correct(
     spacing: float,
     rest: float,
     result: wp.array(dtype=wp.vec3),
+    groups: wp.array(dtype=int),
 ):
     i = wp.hash_grid_point_id(grid, wp.tid())
     p = points[i]
     change = wp.vec3(0.0)
-    query = wp.hash_grid_query(grid, p, spacing * 2.0)
+    query = wp.hash_grid_query(grid, p, spacing * 2.0, groups[i])
     j = int(0)
     while wp.hash_grid_query_next(query, j):
         if j != i:
@@ -188,7 +193,7 @@ def _correct(
             separation = 0.45 * wp.max(0.0, 0.72 - length) / wp.max(1.0e-6, length)
             change += (separation - 1.5 * (multiplier[i] + multiplier[j]) * w * w / rest) * r
     change *= spacing * wp.min(0.65, 0.25 / wp.max(1.0e-8, wp.length(change)))
-    result[i] = _contact(p + change, bodies, fields, spacing * 0.5)
+    result[i] = _contact(p + change, bodies, fields, spacing * 0.5, groups[i] * fields.shape[0])
 
 
 @wp.kernel(enable_backward=False)
@@ -229,13 +234,14 @@ def _integrate(
     air_drag: float,
     v: wp.array(dtype=wp.vec3),
     invalid: wp.array(dtype=int),
+    groups: wp.array(dtype=int),
 ):
     i = wp.hash_grid_point_id(grid, wp.tid())
     p = new[i]
     delta = p - old[i]
     weight = float(1.0)
     smooth = delta
-    query = wp.hash_grid_query(grid, p, spacing * 2.0)
+    query = wp.hash_grid_query(grid, p, spacing * 2.0, groups[i])
     j = int(0)
     while wp.hash_grid_query_next(query, j):
         if j != i:
@@ -304,7 +310,89 @@ class ParticleBoundaries:
             )
 
 
-class PositionBasedFluid:
+class _PBFKernels:
+    """Shared device kernels. Each group indexes a contiguous block of vessel poses."""
+
+    def _allocate(self, count, num_bodies):
+        self.grid = wp.HashGrid(64, 64, 64, device=self.device)
+        self.grid.reserve(count)
+        self.bodies = wp.empty(num_bodies, dtype=wp.transform, device=self.device)
+        self.prior = wp.empty_like(self.bodies)
+        self.multiplier = wp.empty(count, dtype=float, device=self.device)
+        self.work = [wp.empty(count, dtype=wp.vec3, device=self.device) for _ in range(2)]
+        self.invalid = wp.zeros(1, dtype=int, device=self.device)
+        self.invalid_flag = wp.to_torch(self.invalid)
+
+    def _advance(self, dt, steps):
+        n, h = self.count, dt / steps
+        viscosity = min(0.6, 6.0 * self.kinematic_viscosity * h / self.spacing**2)
+        wp.copy(self.prior, self.start)
+        for step in range(1, steps + 1):
+            wp.launch(_interpolate, len(self.bodies), inputs=[self.start, self.end, step / steps, self.bodies])
+            pred, other = self.predicted, self.other
+            wp.launch(
+                _predict,
+                n,
+                inputs=[
+                    self.x,
+                    self.v,
+                    self.bodies,
+                    self.fields,
+                    h,
+                    self.spacing * 0.5,
+                    pred,
+                    self.prior,
+                    viscosity,
+                    self.groups,
+                ],
+            )
+            self.grid.build(pred, self.spacing * 2.0, groups=self.groups)
+            # Warp's HashGrid.build copies a shared host descriptor. Capture
+            # only the device kernels so independent grids cannot alias it.
+            key = (h, self.iterations)
+            if not self.use_step_graph or key != self._graph_key:
+                self._constraints(pred, other, h, viscosity)
+                self._graph_key, self._step_graph = key, None
+            else:
+                if self._step_graph is None:
+                    with wp.ScopedCapture(stream=self.stream) as capture:
+                        self._constraints(pred, other, h, viscosity)
+                    self._step_graph = capture.graph
+                wp.capture_launch(self._step_graph, stream=self.stream)
+            wp.copy(self.prior, self.bodies)
+
+    def _constraints(self, pred, other, h, viscosity):
+        n = self.count
+        for _ in range(self.iterations):
+            wp.launch(_multipliers, n, inputs=[self.grid.id, pred, self.spacing, self.rest, self.multiplier, self.groups])
+            wp.launch(
+                _correct,
+                n,
+                inputs=[
+                    self.grid.id,
+                    pred,
+                    self.multiplier,
+                    self.bodies,
+                    self.fields,
+                    self.spacing,
+                    self.rest,
+                    other,
+                    self.groups,
+                ],
+            )
+            pred, other = other, pred
+        if self.boundaries.static is not None:
+            wp.launch(
+                _static_contact, n, inputs=[self.boundaries.static.id, self.x, pred, self.spacing * 0.5]
+            )
+        wp.launch(
+            _integrate, n,
+            inputs=[self.grid.id, self.x, pred, h, self.spacing, viscosity, self.air_drag, self.v, self.invalid, self.groups],
+        )
+        wp.copy(self.x, pred)
+
+
+class PositionBasedFluid(_PBFKernels):
     """One homogeneous liquid in moving closed shells, in environment coordinates."""
 
     particle_water = True
@@ -372,18 +460,12 @@ class PositionBasedFluid:
         with wp.ScopedStream(self.stream):
             self.boundaries = boundaries or ParticleBoundaries(vessel_meshes, fixed_meshes, self.device)
             self.fields = self.boundaries.fields
-            self.grid = wp.HashGrid(64, 64, 64, device=self.device)
-            self.grid.reserve(n)
-            self.bodies = wp.empty(len(self.vessels), dtype=wp.transform, device=self.device)
-            self.prior = wp.empty_like(self.bodies)
             self.start = wp.from_torch(self.previous_poses[0], dtype=wp.transform)
             self.end = wp.from_torch(self.target[0], dtype=wp.transform)
-            self.multiplier = wp.empty(n, dtype=float, device=self.device)
-            self.work = [wp.empty(n, dtype=wp.vec3, device=self.device) for _ in range(2)]
-            self.invalid = wp.zeros(1, dtype=int, device=self.device)
-        self.backup = torch.empty_like(self.positions), torch.empty_like(self.velocities)
+        # A batched fill only needs its own grid when stepped independently
+        # or when a failed batch is retried with per-fill subdivision.
+        self.grid = None
         torch.cuda.current_stream(self.origins.device).wait_stream(self.torch_stream)
-        self.invalid_flag = wp.to_torch(self.invalid)
         self.reset(fill_counts=fill_counts or {self.source: [n]})
 
     def initial_fill_counts(self, name, env_ids=None):
@@ -407,7 +489,6 @@ class PositionBasedFluid:
             if self.count:
                 self.x = wp.from_torch(self.positions[0, : self.count], dtype=wp.vec3)
                 self.v = wp.from_torch(self.velocities[0, : self.count], dtype=wp.vec3)
-                self.predicted, self.other = (buffer[: self.count] for buffer in self.work)
         self.target.copy_(self.poses())
         if not self._valid_poses():
             self.failures[0] = "Invalid PBF vessel transform at reset"
@@ -432,72 +513,6 @@ class PositionBasedFluid:
         if 0 in env_ids:
             self._rest = self.positions.clone(), self.velocities.clone()
 
-    def _advance(self, dt, steps):
-        n, h = self.count, dt / steps
-        viscosity = min(0.6, 6.0 * self.kinematic_viscosity * h / self.spacing**2)
-        wp.copy(self.prior, self.start)
-        for step in range(1, steps + 1):
-            wp.launch(_interpolate, len(self.vessels), inputs=[self.start, self.end, step / steps, self.bodies])
-            pred, other = self.predicted, self.other
-            wp.launch(
-                _predict,
-                n,
-                inputs=[
-                    self.x,
-                    self.v,
-                    self.bodies,
-                    self.fields,
-                    h,
-                    self.spacing * 0.5,
-                    pred,
-                    self.prior,
-                    viscosity,
-                ],
-            )
-            self.grid.build(pred, self.spacing * 2.0)
-            # Warp's HashGrid.build copies a shared host descriptor. Capture
-            # only the device kernels so independent grids cannot alias it.
-            key = (h, self.iterations)
-            if not self.use_step_graph or key != self._graph_key:
-                self._constraints(pred, other, h, viscosity)
-                self._graph_key, self._step_graph = key, None
-            else:
-                if self._step_graph is None:
-                    with wp.ScopedCapture(stream=self.stream) as capture:
-                        self._constraints(pred, other, h, viscosity)
-                    self._step_graph = capture.graph
-                wp.capture_launch(self._step_graph, stream=self.stream)
-            wp.copy(self.prior, self.bodies)
-
-    def _constraints(self, pred, other, h, viscosity):
-        n = self.count
-        for _ in range(self.iterations):
-            wp.launch(_multipliers, n, inputs=[self.grid.id, pred, self.spacing, self.rest, self.multiplier])
-            wp.launch(
-                _correct,
-                n,
-                inputs=[
-                    self.grid.id,
-                    pred,
-                    self.multiplier,
-                    self.bodies,
-                    self.fields,
-                    self.spacing,
-                    self.rest,
-                    other,
-                ],
-            )
-            pred, other = other, pred
-        if self.boundaries.static is not None:
-            wp.launch(
-                _static_contact, n, inputs=[self.boundaries.static.id, self.x, pred, self.spacing * 0.5]
-            )
-        wp.launch(
-            _integrate, n,
-            inputs=[self.grid.id, self.x, pred, h, self.spacing, viscosity, self.air_drag, self.v, self.invalid],
-        )
-        wp.copy(self.x, pred)
-
     def _valid_poses(self):
         norm_sq = self.target[..., 3:].square().sum(-1)
         return bool(self.target.isfinite().all() & ((norm_sq - 1.0).abs() < 0.01).all())
@@ -516,6 +531,12 @@ class PositionBasedFluid:
         self.torch_stream.wait_stream(caller)
         try:
             with torch.cuda.stream(self.torch_stream), wp.ScopedStream(self.stream):
+                if self.grid is None:
+                    self._allocate(self.particle_count, len(self.vessels))
+                    self.group_ids = wp.zeros(self.particle_count, dtype=int, device=self.device)
+                    self.backup = torch.empty_like(self.positions), torch.empty_like(self.velocities)
+                self.groups = self.group_ids[: self.count]
+                self.predicted, self.other = (buffer[: self.count] for buffer in self.work)
                 self.backup[0].copy_(self.positions)
                 self.backup[1].copy_(self.velocities)
                 for factor in (1, 2, 4):
@@ -538,3 +559,85 @@ class PositionBasedFluid:
         self._step_graph = None
         self.boundaries = self.fields = self.grid = self.work = None
         self.predicted = self.other = self.multiplier = self._rest = self.backup = None
+
+
+class GroupedPBF(_PBFKernels):
+    """Solve independent (environment, fill) groups in one local-coordinate grid.
+
+    The grouped buffers are scratch space. No individual system is mutated
+    until validation succeeds, so a failed step can use the original per-fill
+    retry path without advancing healthy environments twice.
+    """
+
+    def __init__(self, systems, poses, fills_per_env):
+        self.systems, self.poses = systems, poses
+        first = systems[0]
+        self.device, self.stream, self.torch_stream = first.device, first.stream, first.torch_stream
+        self.boundaries, self.fields = first.boundaries, first.fields
+        self.spacing, self.rest = first.spacing, first.rest
+        self.kinematic_viscosity, self.air_drag = first.kinematic_viscosity, first.air_drag
+        self.fills_per_env = fills_per_env
+        self.counts = None
+        self._step_graph = self._graph_key = None
+        self.iterations, self.step_limit = first.iterations, first.step_limit
+        self.use_step_graph = True
+        self.previous = first.previous_poses.new_empty((len(systems), len(first.vessels), 7))
+        self.target = torch.empty_like(self.previous)
+        self.start = wp.from_torch(self.previous.flatten(0, 1), dtype=wp.transform)
+        self.end = wp.from_torch(self.target.flatten(0, 1), dtype=wp.transform)
+        with wp.ScopedStream(self.stream):
+            capacity = sum(system.particle_count for system in systems)
+            self._allocate(capacity, len(self.start))
+        self.particles = first.positions.new_empty((capacity, 3))
+        self.velocity = torch.empty_like(self.particles)
+
+    def _pack(self, counts):
+        # Only active prefixes participate. A partial reset can change offsets
+        # even if the total number of particles stays constant.
+        self._step_graph = self._graph_key = None
+        self.counts = counts
+        self.count = sum(counts)
+        self.groups = wp.array(np.repeat(np.arange(len(counts), dtype=np.int32), counts),
+                               dtype=int, device=self.device)
+        self.predicted, self.other = (buffer[: self.count] for buffer in self.work)
+        self.x = wp.from_torch(self.particles[: self.count], dtype=wp.vec3)
+        self.v = wp.from_torch(self.velocity[: self.count], dtype=wp.vec3)
+        self.positions = [s.positions[0, :s.count] for s in self.systems]
+        self.velocities = [s.velocities[0, :s.count] for s in self.systems]
+        self.starts = [s.previous_poses for s in self.systems]
+
+    def step(self, dt):
+        if not math.isfinite(dt) or dt <= 0.0:
+            raise ValueError("Invalid PBF timestep")
+        if any(s.failures or not s.use_step_graph or s.iterations != self.iterations
+               or s.step_limit != self.step_limit for s in self.systems):
+            return False
+        counts = tuple(s.count for s in self.systems)
+        if not any(counts):
+            return True
+        poses = self.poses()
+        if not bool(poses.isfinite().all() & ((poses[..., 3:].square().sum(-1) - 1.0).abs() < 0.01).all()):
+            return False
+        caller = torch.cuda.current_stream(poses.device)
+        self.torch_stream.wait_stream(caller)
+        try:
+            with torch.cuda.stream(self.torch_stream), wp.ScopedStream(self.stream):
+                if counts != self.counts:
+                    self._pack(counts)
+                self.target.view(len(poses), self.fills_per_env, -1, 7).copy_(poses[:, None])
+                torch.cat(self.starts, out=self.previous)
+                torch.cat(self.positions, out=self.particles[: self.count])
+                torch.cat(self.velocities, out=self.velocity[: self.count])
+                self.invalid.zero_()
+                self._advance(dt, max(1, math.ceil(dt / self.step_limit - 1.0e-6)))
+                if int(self.invalid_flag[0]):
+                    return False
+                torch._foreach_copy_(self.positions, self.particles[: self.count].split(counts))
+                torch._foreach_copy_(self.velocities, self.velocity[: self.count].split(counts))
+                torch._foreach_copy_(self.starts, self.target.split(1))
+                for system in self.systems:
+                    if system.count:
+                        system.revision += 1
+                return True
+        finally:
+            caller.wait_stream(self.torch_stream)

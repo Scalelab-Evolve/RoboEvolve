@@ -162,7 +162,15 @@ def plan_motion(planner, request, start, goals, attempts, rng, diagnostics):
         return _fail("no_solution", "Start is in collision", **diagnostics)
     if "cartesian_path" not in metadata:
         found = False
-        for goal in planner.solutions(start, goals, (0.002, 0.035), start, attempts, rng):
+        if request.target_joints is not None:
+            diagnostics["planning_stage"] = "pink_cspace"
+            goal = np.asarray(request.target_joints)[robot.order]
+            if np.any(goal < robot.lower) or np.any(goal > robot.upper) or not planner.collision.valid(goal):
+                return _fail("no_solution", "Invalid joint goal or goal in collision", **diagnostics)
+            candidates = (goal,)
+        else:
+            candidates = planner.solutions(start, goals, (0.002, 0.035), start, attempts, rng)
+        for goal in candidates:
             found = True
             nodes = _connect(planner, start, goal, rng)
             if nodes is not None:

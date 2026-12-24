@@ -30,7 +30,13 @@ from task.registry import task
 
 from .base_lab_task import LAB_OBSERVATION_KEYS, BaseLabTask
 from .common import (
+    LAB_CONTROL_DT,
     BENCH_HEIGHT,
+    CAP_RADIUS,
+    CAP_TOP,
+    RACK_HALF_X,
+    RACK_HALF_Y,
+    RACK_RIM,
     PIPETTE_WRIST_CAMERA,
     UPRIGHT_COSINE,
     WELLS_MM,
@@ -129,7 +135,7 @@ def _configure_open_tube(prim, stage, *, mechanisms, mesh):
 
 def _declare_samples(task, layout, plan, liquid):
     root = task.asset_resources.assets_root
-    fingers = {"handling_arm": ur5e_pad_paths(root, "handling_arm")}
+    fingers = {"handling_arm": ur5e_pad_paths(task.asset_resources, "handling_arm")}
     layout.actor(
         "source_rack",
         "rigid",
@@ -379,8 +385,7 @@ class _AspirationEvidence(OpenTubeState):
         self.base_links = base_links
         self.liquid = liquid
         self.visuals = None
-        self.dt = cfg.physics_dt
-        self.sample_steps = cfg.decimation
+        self.dt = getattr(cfg, "control_dt", LAB_CONTROL_DT)
         self.warmup_steps = math.ceil(0.35 / self.dt)
         self.hold_steps = math.ceil(0.5 / self.dt)
         self.keys = (
@@ -394,7 +399,6 @@ class _AspirationEvidence(OpenTubeState):
 
     def reset(self):
         self.events = []
-        self.initial_positions = {}
         self.target_extracted = False
         self.base_poses = {}
         self.phase = "settle"
@@ -419,12 +423,25 @@ class _AspirationEvidence(OpenTubeState):
         if episode != self.episode or (self.previous_step is not None and step < self.previous_step):
             self.reset()
             self.episode = episode
-        return not self.invalid_state and (
-            self.previous_step is None or step - self.previous_step >= self.sample_steps
-        )
+        return not self.invalid_state and step != self.previous_step
+
+    def outside_rack(self, target):
+        """Test the complete tube against the rotated rack, including lateral withdrawal."""
+        body = self.tubes[target].body
+        ml = self.plan.capacities[target]
+        local = Rotation.from_euler("z", -self.plan.yaw_deg, degrees=True)
+        bottom = local.apply(self.position(body) - self.plan.center)
+        axis = local.apply(self.orientation(body)[:, 2])
+        # The capped envelope conservatively bounds the open sample.
+        top = bottom + CAP_TOP[ml] * axis
+        radius = CAP_RADIUS[ml] * np.sqrt(np.maximum(0, 1 - axis**2))
+        low, high = np.minimum(bottom, top) - radius, np.maximum(bottom, top) + radius
+        half = np.array([RACK_HALF_X, RACK_HALF_Y])
+        side = np.any(low[:2] > half) or np.any(high[:2] < -half)
+        return bool(low[2] > RACK_RIM or (side and low[2] + self.plan.center[2] >= BENCH_HEIGHT))
 
     def sample(self, step, readback):
-        elapsed_steps = 0 if self.previous_step is None else step - self.previous_step
+        elapsed_steps = int(self.previous_step is not None)
         self.readback = readback
         self.invalid_state = not all(np.isfinite(value).all() for value in self.readback.values())
         if self.invalid_state:
@@ -437,7 +454,6 @@ class _AspirationEvidence(OpenTubeState):
             self.liquid.observe(self)
             return False
         if self.layout is None or not self.layout["accepted"]:
-            self.initial_positions = {label: self.position(s.body).copy() for label, s in self.tubes.items()}
             original_slots = {label: self.seated(label, slot) for label, slot in self.plan.origins.items()}
             fixed = self.fixed_mounts()
             self.layout = {
@@ -449,16 +465,14 @@ class _AspirationEvidence(OpenTubeState):
         if not self.layout["accepted"]:
             return False
         target = self.plan.target
-        body = self.tubes[target].body
-        height = self.position(body)[2]
-        if not self.target_extracted and height > self.initial_positions[target][2] + 0.065:
+        if not self.target_extracted and self.outside_rack(target):
             self.target_extracted = True
             self.event("tube_lifted", target)
         self.liquid.observe(self)
         settled = self.target_extracted and self.liquid.assess_terminal(self)
         if not settled:
             self.settled_at = None
-        elif self.settled_at is None or elapsed_steps >= 2 * self.sample_steps:
+        elif self.settled_at is None:
             self.settled_at = self.steps
         return self.complete
 
@@ -583,7 +597,7 @@ class A_SingleAspiration(BaseLabTask):
 
 
     def _step_aspiration(self, observation):
-        step = observation.metadata["physics_step"]
+        step = observation.metadata["revision"]
         episodes = observation.metadata.get("episode_ids")
         evidence = [self.evidence_by_env[env_id] for env_id in observation.env_ids]
         pending = [

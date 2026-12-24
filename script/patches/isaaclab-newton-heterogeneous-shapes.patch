@@ -1,0 +1,28 @@
+diff --git a/source/isaaclab_newton/isaaclab_newton/assets/articulation/articulation.py b/source/isaaclab_newton/isaaclab_newton/assets/articulation/articulation.py
+index 469bd213..556f2060 100644
+--- a/source/isaaclab_newton/isaaclab_newton/assets/articulation/articulation.py
++++ b/source/isaaclab_newton/isaaclab_newton/assets/articulation/articulation.py
+@@ -3409,6 +3409,9 @@ class Articulation(BaseArticulation):
+             re.compile(root_prim_path_expr),
+             verbose=False,
+             exclude_joint_types=[JointType.FREE, JointType.FIXED],
++            # Neighboring rigid assets may have heterogeneous shape counts.
++            # Data binding still validates every body/joint layout it consumes.
++            allow_partial_layouts=True,
+         )
+ 
+         # container for data access
+diff --git a/source/isaaclab_newton/isaaclab_newton/assets/rigid_object/rigid_object.py b/source/isaaclab_newton/isaaclab_newton/assets/rigid_object/rigid_object.py
+index f0d03a9a..1e0e5caf 100644
+--- a/source/isaaclab_newton/isaaclab_newton/assets/rigid_object/rigid_object.py
++++ b/source/isaaclab_newton/isaaclab_newton/assets/rigid_object/rigid_object.py
+@@ -1073,6 +1073,9 @@ class RigidObject(BaseRigidObject):
+             SimulationManager.get_model(),
+             path_expr_to_glob(root_prim_path_expr),
+             verbose=False,
++            # Rigid state bindings do not require identical collision-shape
++            # counts or strides across worlds containing different assets.
++            allow_partial_layouts=True,
+         )
+ 
+         # container for data access

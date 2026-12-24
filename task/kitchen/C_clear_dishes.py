@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from plugin.check import FINISH, CheckNode
+from plugin.tool.check.posture import within_pose_tolerance
 from plugin.randomizer import Layout
 from roboevolve.engine.physics.particles.mpm import WATER_PARTICLE_ML, WATER_SPACING
 from roboevolve.scene.actor import configure_body
@@ -60,9 +61,7 @@ class WaterCounts:
 
 @dataclass
 class DishHistory:
-    phase: str = "pick"
-    rest_since: int | None = None
-    rest_pose: torch.Tensor | None = None
+    samples: torch.Tensor | None = None
     last_step: int | None = None
 
 
@@ -137,12 +136,10 @@ class ClearKitchenDishes(BaseKitchenTask):
         self.physics_dt = float(world.cfg.sim.dt)
         self.control_dt = self.physics_dt * world.cfg.decimation
         if self.include_water:
-            from pxr import Usd
-
             from roboevolve.engine.physics.particles.mpm import MeshSource
             from roboevolve.scene.actor.actors.mpm_fluid import attach_mpm_liquid
 
-            shell_stage = Usd.Stage.Open(str(VESSEL_SHELLS))
+            shell_stage = self.asset_resources.source_stage(VESSEL_SHELLS)
             self.cavity_profiles = {
                 kind: tuple(
                     map(
@@ -328,37 +325,14 @@ class ClearKitchenDishes(BaseKitchenTask):
         return values.isfinite().all(-1).any(dim=1)
 
     def drain_storage(self, obs):
-        """Follow upward support through resting dishes to the sink's built-in colliders."""
-        states, neighbors = {}, {}
-        native = len(self.drain_surfaces)
+        """Check the drain compartment, including stacked dishes, without force reports."""
+        states = {}
         for name in self.dishes:
             x, y, z = obs.read(f"actor/{name}/pose")[:, :3].unbind(dim=-1)
-            inside = (
-                (x > -1.241)
-                & (x < -1.042)
-                & (y > 3.590)
-                & (y < 3.974)
-                & (z > 0.695)
-                & (z < 0.94)
-                & ~self.contacts(obs, name, "pads").any(dim=1)
-            )
-            contact = self.contacts(obs, name, "support")
-            forces = obs.read(f"sensor/{name}_support/normal_force_matrix_w").sum(dim=1)
-            # First column is the total native reaction, followed by the reactions from other dishes.
-            forces = torch.cat((forces[:, :native].sum(dim=1, keepdim=True), forces[:, native:]), dim=1)
-            touching = torch.cat((contact[:, :native].any(dim=1, keepdim=True), contact[:, native:]), dim=1)
-            loaded = (forces[..., 2] > 0.10) & (forces[..., 2] > 0.5 * forces.norm(dim=-1))
-            support = torch.stack((touching, touching & loaded), dim=-1) & inside[:, None, None]
-            states[name], neighbors[name] = support[:, 0], support[:, 1:]
-        for _ in range(3):
-            states = {
-                name: states[name]
-                | (
-                    neighbors[name]
-                    & torch.stack([states[other] for other in self.dishes if other != name], dim=1)
-                ).any(dim=1)
-                for name in self.dishes
-            }
+            inside = ((x > -1.241) & (x < -1.042) & (y > 3.590) & (y < 3.974)
+                      & (z > .695) & (z < .94))
+            released = ~self.contacts(obs, name, "pads").any(dim=1)
+            states[name] = torch.stack((inside, inside & released), dim=-1)
         return states
 
     def inside_vessel(self, name, particles, pose):
@@ -453,25 +427,18 @@ class ClearKitchenDishes(BaseKitchenTask):
             for name, dish_rows in zip(self.dishes, values, strict=True)
         }
 
-    def track_rest(self, record, step, stride, pose, supported):
-        if not supported or record.last_step not in (None, step, step - stride):
-            record.rest_since = None
-            record.phase = "pick"
-        record.last_step = step
-        if not supported:
+    def track_rest(self, record, revision, control_dt, pose, stowed):
+        if not stowed:
+            record.samples = None
+            record.last_step = None
             return False
-        anchor = record.rest_pose
-        if (
-            record.rest_since is None
-            or (pose[:3] - anchor[:3]).norm() > 0.003
-            or (pose[3:] * anchor[3:]).sum().abs() < 0.999
-        ):
-            record.rest_since = step
-            record.rest_pose = pose.clone()
-            record.phase = "pick"
-        elif step - record.rest_since >= hold_steps(0.50, self.physics_dt, stride):
-            record.phase = "done"
-        return record.phase == "done"
+        steps = 1 + hold_steps(0.50, control_dt)
+        if record.samples is None:
+            record.samples = pose[None].clone()
+        elif revision is None or record.last_step != revision:
+            record.samples = torch.cat((record.samples, pose[None]))[-steps:]
+        record.last_step = revision
+        return len(record.samples) == steps and within_pose_tolerance(record.samples)
 
     def dropped(self, obs):
         poses = {name: obs.read(f"actor/{name}/pose") for name in self.dishes}
@@ -493,8 +460,7 @@ class ClearKitchenDishes(BaseKitchenTask):
         poses = {name: obs.read(f"actor/{name}/pose") for name in self.dishes}
         water = self.water_counts(obs, poses, track_spill=True) if self.include_water else {}
         results = []
-        step, world = int(obs.metadata["physics_step"]), obs.metadata["world_id"]
-        stride = max(1, round(obs.metadata["control_dt"] / self.physics_dt))
+        revision, world = obs.metadata.get("revision"), obs.metadata["world_id"]
         for row, env in enumerate(obs.env_ids):
             dishes = self.active_dishes(env)
             if env in self._reshuffling:
@@ -513,7 +479,7 @@ class ClearKitchenDishes(BaseKitchenTask):
                     break
                 record = self.history.setdefault((world, env, name), DishHistory())
                 stowed = bool(drain[name][row, 1]) and (counts is None or counts.poured())
-                count += self.track_rest(record, step, stride, pose, stowed)
+                count += self.track_rest(record, revision, obs.metadata["control_dt"], pose, stowed)
             else:
                 if count == len(dishes):
                     spill = self.spilled_particles.get((world, env))

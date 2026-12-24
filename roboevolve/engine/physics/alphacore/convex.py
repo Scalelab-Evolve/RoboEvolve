@@ -58,11 +58,11 @@ def usd_convex_mesh(path):
     cache = UsdGeom.XformCache()
     root_inverse = cache.GetLocalToWorldTransform(root).GetInverse()
     parts = []
-    for prim in Usd.PrimRange(root, Usd.TraverseInstanceProxies()):
-        if prim.IsA(UsdGeom.Mesh):
-            matrix = np.array(cache.GetLocalToWorldTransform(prim)*root_inverse)
-            points = np.asarray(UsdGeom.Mesh(prim).GetPointsAttr().Get(), dtype=np.float64)
-            parts.append(points@matrix[:3, :3]+matrix[3, :3])
+    from roboevolve.utils.usd_structure import schema_prims
+    for prim in schema_prims(root, UsdGeom.Mesh, proxies=True):
+        matrix = np.array(cache.GetLocalToWorldTransform(prim)*root_inverse)
+        points = np.asarray(UsdGeom.Mesh(prim).GetPointsAttr().Get(), dtype=np.float64)
+        parts.append(points@matrix[:3, :3]+matrix[3, :3])
     if not parts:
         raise ValueError(f"USD asset contains no meshes: {path}")
     return convex_mesh(np.concatenate(parts))

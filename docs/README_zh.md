@@ -10,10 +10,10 @@
 
 请使用 Linux、NVIDIA RTX GPU、Git LFS 和 `uv`，并先激活**已安装 Isaac Sim 和 Isaac Lab 的 Python 3.12 环境**。参考环境使用 Isaac Sim 6.1、Isaac Lab 3.0.0、PyTorch 2.11.0+cu128 和 Warp 1.17.0。无界面运行时，请在阅读并接受 Isaac Sim 使用条款后再设置 `OMNI_KIT_ACCEPT_EULA=YES`。
 
-递归克隆会取回主仓指定版本的评测插件。后续命令都在 RoboEvolve 根目录执行。若已克隆主仓，进入该目录运行 `git submodule update --init --recursive` 即可补齐插件。
+递归克隆会取回主仓指定版本的评测插件。后续命令都在 RoboEvolve 根目录执行。若已克隆主仓，进入该目录运行 `git submodule update --init -- plugin/RoboRSIBench` 即可补齐插件。
 
 ```bash
-git clone --recurse-submodules https://github.com/Scalelab-Evolve/RoboEvolve.git
+git clone --recurse-submodules=plugin/RoboRSIBench https://github.com/Scalelab-Evolve/RoboEvolve.git
 cd RoboEvolve
 GIT_LFS_SKIP_SMUDGE=1 git clone https://www.modelscope.cn/datasets/byml2024/RoboRSIBenchAssets.git assets
 (cd assets && git lfs install --local && git lfs pull && sha256sum --quiet -c SHA256SUMS)
@@ -101,3 +101,18 @@ roborsibench plan --config plugin/RoboRSIBench/config/supermarket.yml --target C
 要接入自己的模型，请从 [Policy 接入与提交指南](https://github.com/Scalelab-Evolve/RoboRSIBench/blob/main/docs/policy_zh.md) 开始，用超市 A1 测试单个任务。
 
 [Apache 2.0 许可](../LICENSE) · [资产署名和使用条款](https://www.modelscope.cn/datasets/byml2024/RoboRSIBenchAssets)
+
+## Isaac Lab 路径与 OVRTX 画面核验
+
+先确认运行时使用的 Isaac Lab 源目录。下列补丁涵盖 USD 直接查找、相机行序、刚体与相机路径解析以及 Newton 异构形状。相机资源路径补丁依赖相机行序补丁。先检查版本是否兼容，已应用或检查失败时请跳过相应补丁。应用后重启 Kit。
+
+```bash
+sdk="${ISAACLAB_ROOT:-$PWD/.cache/IsaacLab}"
+for patch in isaaclab-direct-prim-lookup isaaclab-camera-row-order isaaclab-camera-resource-paths \
+  isaaclab-physx-resource-paths isaaclab-newton-heterogeneous-shapes isaaclab-newton-frame-paths; do
+  file="$PWD/script/patches/$patch.patch"
+  git -C "$sdk" apply --check "$file" && git -C "$sdk" apply "$file"
+done
+```
+
+默认渲染配置位于 `config/world/render/ovrtx.yml`。验证 OVRTX 时，检查场景重置后标签与仪表贴图是否随当前环境刷新，并对照物体边界确认刚体缩放仅应用一次。实验室的设备说明图由任务包随附。`ovrtx_256.yml` 为多卡示例，使用前须检查 GPU 编号及每个进程的环境数量。

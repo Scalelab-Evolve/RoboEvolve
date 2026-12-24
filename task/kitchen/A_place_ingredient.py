@@ -8,8 +8,10 @@ from typing import NamedTuple
 import numpy as np
 import shapely
 import torch
+from scipy.spatial import ConvexHull
 
 from plugin.check import FINISH, CheckNode, StepCheckResult
+from plugin.tool.check import height_tolerance, stable_pose_window
 from roboevolve.scene.actor import configure_body
 from roboevolve.utils.pose import Pose
 from task.registry import task
@@ -17,13 +19,10 @@ from task.registry import task
 from .base_kitchen_task import BaseKitchenTask
 from .common import (
     ASSETS,
-    BOARD_SURFACE,
-    COUNTER_SURFACE,
     KitchenCheck,
+    finger_pad_points,
     planar,
-    stable_poses,
-    supported,
-    touching_fingers,
+    solid_hull_center,
 )
 
 
@@ -53,16 +52,22 @@ class PlaceIngredient(BaseKitchenTask):
 
     def __init__(self, *, ingredient=None, region=None, **options):
         super().__init__(**options)
+        self.cfg.observation_keys += ("actor/tomato/bbox", "actor/cucumber/bbox")
         if ingredient not in (None, *self.food_names):
             raise ValueError("ingredient must be tomato or cucumber")
         if region not in (None, "board", "right", "negative-x"):
             raise ValueError("A1 uses the chopping board excluding the handle area")
         self.ingredient = ingredient
         self.vertices = {}
+        self.planes = {}
+        self.centers = {}
         for name in self.food_names:
             metadata = json.loads((ASSETS / f"rigid/kitchen/{name}/metadata.json").read_text())
-            self.vertices[name] = torch.tensor(metadata["convex_vertices"])
-        self.counter_contact = {}
+            hull = ConvexHull(metadata["convex_vertices"])
+            self.vertices[name] = torch.tensor(hull.points, dtype=torch.float32)
+            self.planes[name] = torch.tensor(hull.equations, dtype=torch.float32)
+            self.centers[name] = solid_hull_center(hull)
+        self.counter_history = {}
         self.stability = {}
 
     def episode(self, env):
@@ -112,10 +117,11 @@ class PlaceIngredient(BaseKitchenTask):
 
     @staticmethod
     def configure_food(prim, stage):
-        from pxr import PhysxSchema, Usd, UsdPhysics
+        from pxr import PhysxSchema, UsdPhysics
+        from roboevolve.utils.usd_structure import schema_prims
 
         configure_body(prim, stage)
-        for body in Usd.PrimRange(prim):
+        for body in schema_prims(prim, (UsdPhysics.CollisionAPI, UsdPhysics.RigidBodyAPI)):
             if body.HasAPI(UsdPhysics.CollisionAPI):
                 # The board is only 15 mm thick. Avoid a speculative contact
                 # with the worktop through the board while the food settles.
@@ -128,7 +134,6 @@ class PlaceIngredient(BaseKitchenTask):
                 dynamics.CreateSolverVelocityIterationCountAttr(4)
 
     def build_station(self):
-        pads = [f"robot/Embodies/aloha_agilex/Links/{arm}_link{i}" for arm in ("fl", "fr") for i in (7, 8)]
         for food in self.food_names:
             self.create_actor(
                 name=food,
@@ -137,37 +142,11 @@ class PlaceIngredient(BaseKitchenTask):
                 pose=[self.food_pose(env, food) for env in range(self.cfg.scene.num_envs)],
                 configure_prim=self.configure_food,
             )
-            self.contact_sensor(f"{food}_fingers", food, pads)
-            self.contact_sensor(f"{food}_board", food, [BOARD_SURFACE])
-            self.track_counter_contact(food)
-
-    def track_counter_contact(self, food):
-        from isaaclab.sensors import ContactSensorCfg
-
-        from roboevolve.scene.sensor import SensorCfg
-
-        name = f"{food}_counter"
-        fields = ("contact_pos_w", "normal_force_matrix_w_history")
-        self.cfg.observation_keys += tuple(f"sensor/{name}/{field}" for field in fields)
-        self.create_sensor(
-            SensorCfg(
-                name=name,
-                prim_path=food,
-                native_cfg=ContactSensorCfg(
-                    prim_path=food,
-                    track_contact_points=True,
-                    filter_prim_paths_expr=["{ENV_REGEX_NS}/" + COUNTER_SURFACE],
-                    max_contact_data_count_per_prim=1024,
-                    history_length=self.env_builder.world.cfg.decimation,
-                ),
-                metadata={"observation_fields": fields},
-            )
-        )
 
     def clear_history(self, session):
         for env in session.env_ids:
             self.stability.pop((session.world_id, env), None)
-            self.counter_contact.pop((session.world_id, env), None)
+            self.counter_history.pop((session.world_id, env), None)
 
     def place_station(self, session, rows):
         self.place_rows(
@@ -185,17 +164,8 @@ class PlaceIngredient(BaseKitchenTask):
 
     @cached_property
     def usable_board(self):
-        from pxr import Usd, UsdGeom
-
-        # The scoring boundary always comes from the original board, including the handle.
-        stage = Usd.Stage.Open(str(BaseKitchenTask.chopping_board_asset))
-        mesh = UsdGeom.Mesh(next(p for p in stage.Traverse() if p.IsA(UsdGeom.Mesh)))
-        transform = np.asarray(mesh.ComputeLocalToWorldTransform(Usd.TimeCode.Default()))
-        xyz = np.asarray(mesh.GetPointsAttr().Get()) @ transform[:3, :3] + transform[3, :3]
-        # The board collision mesh is triangulated. Its flat top includes the rounded rim and handle slot.
-        faces = xyz[np.asarray(mesh.GetFaceVertexIndicesAttr().Get()).reshape(-1, 3)]
-        top = faces[faces[:, :, 2].min(axis=1) >= xyz[:, 2].max() - 0.0001]
-        surface = shapely.union_all(shapely.polygons(top[:, :, :2]))
+        # Keep the original board outline and handle despite the simplified collision mesh.
+        surface = self.top_surface(BaseKitchenTask.chopping_board_asset)
         # Exclude the slot and the grip between it and the +X outer edge.
         (slot,) = surface.interiors
         xmin, ymin, _, ymax = slot.bounds
@@ -216,23 +186,36 @@ class PlaceIngredient(BaseKitchenTask):
 
     def in_target(self, pose, name):
         world = self.world_vertices(pose, name)
+        low, high = torch.aminmax(world[:, :, 2], dim=1)
+        tolerance = height_tolerance((high - low) / 2, .008)
+        seated = (low - self.board_top).abs() <= tolerance + 1e-7
+        if not seated.any():
+            return seated
         footprints = shapely.convex_hull(shapely.multipoints(world[:, :, :2].detach().cpu().numpy()))
         inside = torch.as_tensor(shapely.covers(self.usable_board, footprints), device=pose.device)
-        return inside & ((world[:, :, 2].amin(1) - self.board_top).abs() < 0.008)
+        return inside & seated
+
+    def near_pads(self, pose, name, points):
+        # Signed distances to the hull planes. The 3 mm margin covers pad sampling gaps.
+        local = (points - pose[:, None, :3]) @ Pose(pose).R
+        planes = self.planes[name].to(pose)
+        distances = local @ planes[:, :3].T + planes[:, 3]
+        return (distances.amax(-1) <= .003).any(-1)
 
     def condition(self, obs, phase):
+        points = finger_pad_points(obs) if phase == "release" else None
         rows = []
         for name in self.food_names:
             pose = obs.read(f"actor/{name}/pose")
-            if phase == "lift":
-                low, _ = self.hull_bounds(pose, name)
-                value = low[:, 2] > self.counter_top + 0.065
+            if phase in ("pickup", "lift"):
+                height = obs.read(f"actor/{name}/bbox")[:, 0, 2] - self.counter_top
+                value = height > (0.010 if phase == "pickup" else 0.065)
             elif phase == "fell":
                 value = pose[:, 2] < self.counter_top - 0.05
             else:
-                touching = touching_fingers(obs, name)
-                value = touching if phase == "contact" else (
-                    self.in_target(pose, name) & ~touching & supported(obs, f"{name}_board")
+                near = self.near_pads(pose, name, points)
+                value = (
+                    self.in_target(pose, name) & ~near & points.isfinite().all(dim=(1, 2))
                 )
             selected = pose.new_tensor([self.episode(e).requested == name for e in obs.env_ids]).bool()
             rows.append(selected & value)
@@ -246,19 +229,20 @@ class PlaceIngredient(BaseKitchenTask):
             food = self.episode(env).requested
             key = (world, env)
             episode = episodes[env]
-            previous, lifted, touched = self.counter_contact.get(key, (episode, False, False))
+            previous, lifted, touched = self.counter_history.get(key, (episode, False, False))
             if previous != episode:
                 lifted, touched = False, False
-            if lifted and not touched:
-                prefix = f"sensor/{food}_counter"
-                points = obs.read(f"{prefix}/contact_pos_w")[row]
-                forces = obs.read(f"{prefix}/normal_force_matrix_w_history")[row]
-                touched = bool(points.isfinite().all(dim=-1).any() | (forces.abs().sum(dim=-1) > 0).any())
-            elif not lifted:
+            if not touched:
                 pose = obs.read(f"actor/{food}/pose")[row : row + 1]
-                low, _ = self.hull_bounds(pose, food)
-                lifted = bool(low[0, 2] > self.counter_top + 0.008)
-            self.counter_contact[key] = (episode, lifted, touched)
+                vertices = self.world_vertices(pose, food)[0]
+                height = vertices[:, 2] - self.counter_top
+                if not lifted:
+                    lifted = bool(height.amin() > .008)
+                elif height.amin() <= .002:
+                    # Only the exposed work surface counts, not free space beyond the edge.
+                    near = vertices[height <= .002, :2].detach().cpu().numpy()
+                    touched = bool(shapely.intersects_xy(self.counter_top_polygon, near[:, 0], near[:, 1]).any())
+            self.counter_history[key] = (episode, lifted, touched)
             bonuses.append(0.0 if touched else 20.0)
         return bonuses
 
@@ -271,10 +255,14 @@ class PlaceIngredient(BaseKitchenTask):
             return self.condition(obs, "lift")
 
         def settled(obs):
-            poses = torch.stack([obs.read(f"actor/{self.episode(env).requested}/pose")[i]
-                                 for i, env in enumerate(obs.env_ids)])
-            return stable_poses(obs, poses[:, None], self.condition(obs, "release"), self.stability,
-                                dt=getattr(self, "step_seconds", 1 / 60))
+            names = [self.episode(env).requested for env in obs.env_ids]
+            poses = torch.stack([obs.read(f"actor/{name}/pose")[i] for i, name in enumerate(names)])
+            offsets = torch.stack([self.centers[name] for name in names]).to(poses)
+            poses[:, :3] += (Pose(poses).R @ offsets[..., None]).squeeze(-1)
+            return stable_pose_window(
+                obs, poses, self.condition(obs, "release"), self.stability,
+                steps=20, distance=.010, angle_deg=1.0,
+            )
 
         return KitchenCheck(
             task=self,
@@ -286,13 +274,14 @@ class PlaceIngredient(BaseKitchenTask):
             step_check=lambda obs: StepCheckResult(points=self.clean_placement_bonus(obs)),
             process_nodes=(
                 CheckNode(name="initial", transitions={
-                    "place": lifted, "lift": lambda obs: self.condition(obs, "contact"), "contact": self.initial_valid,
+                    FINISH: settled, "place": lifted,
+                    "lift": lambda obs: self.condition(obs, "pickup"), "contact": self.initial_valid,
                 }),
                 CheckNode(
                     name="contact",
-                    transitions={"place": lifted, "lift": lambda obs: self.condition(obs, "contact")},
+                    transitions={FINISH: settled, "place": lifted, "lift": lambda obs: self.condition(obs, "pickup")},
                 ),
-                CheckNode(name="lift", progress=0.3, transitions={"place": lifted}),
+                CheckNode(name="lift", progress=0.3, transitions={FINISH: settled, "place": lifted}),
                 CheckNode(
                     name="place",
                     progress=0.65,

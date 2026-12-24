@@ -1,0 +1,109 @@
+diff --git a/source/isaaclab/isaaclab/sensors/camera/camera.py b/source/isaaclab/isaaclab/sensors/camera/camera.py
+--- a/source/isaaclab/isaaclab/sensors/camera/camera.py
++++ b/source/isaaclab/isaaclab/sensors/camera/camera.py
+@@ -674,7 +674,11 @@
+         # Build the render spec early — both the wrapper ISP (which delegates
+         # any renderer-side per-camera setup) and ``create_render_data`` consume
+         # it, and the prims are already authored at this point.
+-        cam_paths = tuple(str(p.GetPath()) for p in sim_utils.find_matching_prims(self.cfg.prim_path, self.stage))
++        resolver = getattr(self.cfg, "camera_prim_path_resolver", None)
++        if resolver is None:
++            cam_paths = tuple(str(p.GetPath()) for p in sim_utils.find_matching_prims(self.cfg.prim_path, self.stage))
++        else:
++            cam_paths = tuple(resolver(self.stage, self.cfg.prim_path))
+         render_spec = CameraRenderSpec(
+             cfg=self.cfg,
+             device=str(self._device),
+@@ -696,7 +700,8 @@
+         # Heterogeneous Newton clone groups may expand a regex in prototype order.
+         # Bind poses in the same concrete order as the renderer's camera rows.
+         frame_paths = self.cfg.prim_path
+-        if cam_paths and "newton" in sim_ctx.physics_manager.__name__.lower():
++        backend = sim_ctx.physics_manager.__name__.lower()
++        if cam_paths and ("newton" in backend or (resolver is not None and backend == "physxmanager")):
+             frame_paths = list(cam_paths)
+         self._view = FrameView(frame_paths, device=self._device, stage=self.stage)
+         # Check that sizes are correct
+diff --git a/source/isaaclab/isaaclab/sensors/camera/camera_cfg.py b/source/isaaclab/isaaclab/sensors/camera/camera_cfg.py
+--- a/source/isaaclab/isaaclab/sensors/camera/camera_cfg.py
++++ b/source/isaaclab/isaaclab/sensors/camera/camera_cfg.py
+@@ -7,7 +7,7 @@
+ 
+ import warnings
+ from dataclasses import MISSING, field
+-from typing import TYPE_CHECKING, Any, Literal
++from typing import TYPE_CHECKING, Any, Callable, Literal
+ 
+ from ...renderers import RendererCfg
+ from ...sim import FisheyeCameraCfg, PinholeCameraCfg
+@@ -64,6 +64,9 @@
+         The parent frame is the frame the sensor attaches to. For example, the parent frame of a
+         camera at path ``/World/envs/env_0/Robot/Camera`` is ``/World/envs/env_0/Robot``.
+     """
++
++    camera_prim_path_resolver: Callable | None = None
++    """Optional function (USD stage, expression) returning ordered authored camera paths."""
+ 
+     spawn: PinholeCameraCfg | FisheyeCameraCfg | None = MISSING
+     """Spawn configuration for the asset.
+diff --git a/source/isaaclab/isaaclab/sim/views/usd_frame_view.py b/source/isaaclab/isaaclab/sim/views/usd_frame_view.py
+--- a/source/isaaclab/isaaclab/sim/views/usd_frame_view.py
++++ b/source/isaaclab/isaaclab/sim/views/usd_frame_view.py
+@@ -61,7 +61,7 @@
+ 
+     def __init__(
+         self,
+-        prim_path: str,
++        prim_path: str | list[str] | tuple[str, ...],
+         device: str = "cpu",
+         validate_xform_ops: bool = True,
+         stage: Usd.Stage | None = None,
+@@ -70,7 +70,7 @@
+         """Initialize the view with matching prims.
+ 
+         Args:
+-            prim_path: USD prim path pattern to match prims. Supports wildcards (``*``) and
++            prim_path: Ordered concrete USD paths or a USD prim path pattern. Patterns support wildcards (``*``) and
+                 regex patterns (e.g., ``"/World/Env_[^/]*/Robot"``). See
+                 :func:`isaaclab.sim.utils.find_matching_prims` for pattern syntax.
+             device: Device to place arrays on. Can be ``"cpu"`` or CUDA devices like
+@@ -90,7 +90,17 @@
+         self._device = device
+ 
+         stage = sim_utils.get_current_stage() if stage is None else stage
+-        self._prims: list[Usd.Prim] = sim_utils.find_matching_prims(prim_path, stage=stage)
++        if isinstance(prim_path, (list, tuple)):
++            if len(set(prim_path)) != len(prim_path):
++                raise ValueError("Expected unique concrete frame paths.")
++            self._prims = []
++            for path in prim_path:
++                prim = stage.GetPrimAtPath(path)
++                if not prim:
++                    raise ValueError(f"Frame prim does not exist: {path!r}")
++                self._prims.append(prim)
++        else:
++            self._prims = sim_utils.find_matching_prims(prim_path, stage=stage)
+         # string paths are built lazily on first access of :attr:`prim_paths`
+         self._prim_paths: list[str] | None = None
+ 
+diff --git a/source/isaaclab_physx/isaaclab_physx/sim/views/fabric_frame_view.py b/source/isaaclab_physx/isaaclab_physx/sim/views/fabric_frame_view.py
+--- a/source/isaaclab_physx/isaaclab_physx/sim/views/fabric_frame_view.py
++++ b/source/isaaclab_physx/isaaclab_physx/sim/views/fabric_frame_view.py
+@@ -165,7 +165,7 @@
+ 
+     def __init__(
+         self,
+-        prim_path: str,
++        prim_path: str | list[str] | tuple[str, ...],
+         device: str = "cpu",
+         validate_xform_ops: bool = True,
+         stage: Usd.Stage | None = None,
+@@ -174,7 +174,7 @@
+         """Initialize the view.
+ 
+         Args:
+-            prim_path: USD prim-path pattern to match.
++            prim_path: USD prim-path pattern or ordered concrete paths.
+             device: Device for Warp arrays. Either ``"cpu"`` or any CUDA
+                 device string (``"cuda:0"``, ``"cuda:1"``, ...); Fabric
+                 acceleration is supported on every CUDA index.

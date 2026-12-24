@@ -8,11 +8,14 @@ remote worlds use the same request contract.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Protocol, Sequence
 
+import numpy as np
 import torch
+
 from roboevolve.observation.utils.compression import CompressedTensor
+from roboevolve.observation.utils.values import is_packed_points, move_observation
 
 
 @dataclass(frozen=True)
@@ -63,6 +66,39 @@ class RuntimeObservationEndpoint:
         return tuple(self.runtime.available_observation_keys(world_id))
 
 
+def pack_ray_value(value):
+    """Avoid CUDA deserialization on collectors and serializing entire backing stores."""
+    if is_packed_points(value):
+        return move_observation(value, "cpu", None)
+    if isinstance(value, torch.Tensor):
+        cpu = value.detach().cpu().contiguous()
+        try:
+            return cpu.numpy()
+        except TypeError:  # Torch-only dtypes, e.g. bfloat16.
+            return cpu.clone()
+    return value  # Already compressed.
+
+
+def unpack_ray_value(value):
+    # Ray's NumPy results are read-only object store views. The public API
+    # returns writable tensors that do not pin whole Ray objects in the cache.
+    return torch.from_numpy(value.copy()) if isinstance(value, np.ndarray) else value
+
+
+def pack_ray_responses(responses):
+    return tuple(replace(r, value=pack_ray_value(r.value)) for r in responses)
+
+
+def unpack_ray_responses(responses):
+    return tuple(replace(r, value=unpack_ray_value(r.value)) for r in responses)
+
+
+def map_packet_values(packet, transform):
+    frame = packet.observation
+    values = {k: transform(v) for k, v in frame.data.items()}
+    return replace(packet, observation=replace(frame, data=values))
+
+
 class RayObservationEndpoint:
     """Ray adapter for a Runtime actor handle.
 
@@ -82,8 +118,13 @@ class RayObservationEndpoint:
             ray_module = ray
         self.ray = ray_module
 
+    @property
+    def default_device(self):
+        # A remote CUDA ordinal has no meaning on the collector.
+        return torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else None
+
     def read_observations(self, requests: Sequence[ObservationRequest]) -> Sequence[ObservationResponse]:
-        return tuple(self.ray.get(self.actor.read_observations.remote(tuple(requests))))
+        return unpack_ray_responses(self.ray.get(self.actor.read_observations.remote(tuple(requests))))
 
     def available_keys(self, world_id: str) -> tuple[str, ...]:
         return tuple(self.ray.get(self.actor.available_observation_keys.remote(world_id)))

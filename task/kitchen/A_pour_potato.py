@@ -13,10 +13,8 @@ from task.registry import task
 from .base_kitchen_task import BaseKitchenTask
 from .common import (
     ASSETS,
-    BOARD_SURFACE,
     COUNTER_SURFACE,
     KitchenCheck,
-    optional_field,
     stable_poses,
     touching_fingers,
 )
@@ -50,7 +48,6 @@ class PourYolk(BaseKitchenTask):
     counter_top = 0.79705
     counter_surface = COUNTER_SURFACE
     room_floor = "room/Scene/model_05kitchen/body/E_MMMMMM_5443063/P_1348d5f4ec7c89f7"
-    board_surface = BOARD_SURFACE
     peas = tuple(f"pea_{index:03d}" for index in range(200))
     finger_links = tuple(f"{arm}_link{i}" for arm in ("fl", "fr") for i in (7, 8))
     gripper_links = ("fl_link6", "fr_link6", *finger_links)
@@ -75,17 +72,14 @@ class PourYolk(BaseKitchenTask):
 
     def __init__(self, **options):
         super().__init__(**options)
-        self.cfg.observation_keys += (
-            "sensor/potato_bowl_support/contact_pos/env",
-            "sensor/pea_bowl_support/contact_pos/env",
-        )
+        self.cfg.observation_keys += ("actor/potato_bowl/bbox",)
         self.windows = {}
         self.receiver_homes = {}
         self.home_positions = {}
         self.food_touch_episodes = {}
 
     # 002_bowl: measured outside radius, lip height, inner floor and opening.
-    # The pea receiver keeps its own measured profile and support sensor.
+    # The pea receiver keeps its own measured profile.
     sources = {
         0: (0.0601, 0.0478, 0.0030, 0.0566),
         1: (0.0556, 0.04585, 0.0032, 0.0523),
@@ -141,9 +135,10 @@ class PourYolk(BaseKitchenTask):
         }
 
     def build_station(self):
-        from pxr import Usd, UsdPhysics
+        from pxr import UsdPhysics
+        from roboevolve.utils.usd_structure import schema_prims
 
-        robot_stage = Usd.Stage.Open(str(self.robot_cfgs[0].asset_path))
+        robot_stage = self.asset_resources.source_stage(self.robot_cfgs[0].asset_path)
         root = robot_stage.GetDefaultPrim()
         env = "{ENV_REGEX_NS}/"
         links = "robot/Embodies/aloha_agilex/Links/"
@@ -151,8 +146,8 @@ class PourYolk(BaseKitchenTask):
         grippers = [env + links + link for link in self.gripper_links]
         forbidden = [
             env + "robot/" + str(prim.GetPath().MakeRelativePath(root.GetPath()))
-            for prim in Usd.PrimRange(root)
-            if prim.HasAPI(UsdPhysics.RigidBodyAPI) and prim.GetName() not in self.gripper_links
+            for prim in schema_prims(root, UsdPhysics.RigidBodyAPI)
+            if prim.GetName() not in self.gripper_links
         ]
         forbidden += [
             env + self.counter_surface,
@@ -184,14 +179,9 @@ class PourYolk(BaseKitchenTask):
                 pose=[row[name] for row in layouts],
                 configure_prim=configure_body,
             )
-            if name.endswith("_bowl"):
-                surfaces = [self.board_surface]
-                if name == "potato_bowl":
-                    surfaces.append(self.counter_surface)
+            if name == "potato_bowl":
                 body = name + self.asset_resources.describe_actor("rigid", path).body_path()
-                self.contact_sensor(f"{name}_support", body, surfaces)
-                if name == "potato_bowl":
-                    self.contact_sensor("potato_bowl_fingers", body, fingers)
+                self.contact_sensor("potato_bowl_fingers", body, fingers)
         # Peas have their rigid body at the actor root; the potato has a nested body.
         potato_body = "potato" + self.asset_resources.describe_actor("rigid", "069_vagetable/0").body_path()
         for name, body in zip(self.food_groups, (potato_body, r"pea_[0-9][0-9][0-9]"), strict=True):
@@ -278,14 +268,8 @@ class PourYolk(BaseKitchenTask):
     def source_loaded(self, obs):
         return self.cavity(obs, "potato_bowl", ("potato",))[:, 0]
 
-    def grasped(self, obs):
-        source = obs.read("actor/potato_bowl/pose")
-        lifted = source[:, 2] > self.board_top + 0.025
-        points = optional_field(obs, "sensor/potato_bowl_fingers/contact_pos_w")
-        if points is None:
-            return lifted
-        pads = points.reshape(len(points), -1, 2, 2, 3).isfinite().all(-1).any(dim=1)
-        return lifted | pads.all(-1).any(-1)
+    def lifted(self, obs):
+        return obs.read("actor/potato_bowl/bbox")[:, 0, 2] > self.board_top + 0.025
 
     def at_home(self, obs, name, homes):
         bowl = Pose(obs.read(f"actor/{name}/pose"))
@@ -297,9 +281,13 @@ class PourYolk(BaseKitchenTask):
         )
 
     def on_surface(self, obs, bowl, height):
-        points = obs.read(f"sensor/{bowl}_support/contact_pos/env")
-        heights = points[..., 2].flatten(1)
-        return ((heights - height).abs() < 0.006).any(-1)
+        p = obs.read(f"actor/{bowl}/pose")[:, :3]
+        on_board = (p[:, 0].abs() <= .24471) & (p[:, 1].abs() <= .17665)
+        if height == self.board_top:
+            inside = on_board
+        else:
+            inside = ~on_board & self.over_counter(p)
+        return inside & ((p[:, 2] - height).abs() <= .010)
 
     def delivered(self, obs):
         return self.potato_in_receiver(obs) & ~self.source_loaded(obs)
@@ -318,8 +306,7 @@ class PourYolk(BaseKitchenTask):
             & self.peas_present(obs)
         )
         poses = torch.stack([obs.read(f"actor/{name}/pose") for name in ("potato_bowl", "pea_bowl", "potato")], 1)
-        return poses.new_tensor(stable_poses(obs, poses, valid, self.windows, distance=0.005, alignment=0.999,
-                                             dt=getattr(self, "step_seconds", 1 / 60)), dtype=torch.bool)
+        return poses.new_tensor(stable_poses(obs, poses, valid, self.windows), dtype=torch.bool)
 
     def clean_handling_bonus(self, obs):
         world = obs.metadata["world_id"]
@@ -387,8 +374,8 @@ class PourYolk(BaseKitchenTask):
             step_check_score=20,
             step_check=lambda obs: StepCheckResult(points=self.clean_handling_bonus(obs)),
             process_nodes=(
-                CheckNode(name="source", transitions={"return_bowl": self.delivered, "transfer": self.grasped, "grasp": setup}),
-                CheckNode(name="grasp", transitions={"return_bowl": self.delivered, "transfer": self.grasped}),
+                CheckNode(name="source", transitions={"return_bowl": self.delivered, "transfer": self.lifted, "grasp": setup}),
+                CheckNode(name="grasp", transitions={"return_bowl": self.delivered, "transfer": self.lifted}),
                 CheckNode(name="transfer", progress=0.5, transitions={"return_bowl": self.delivered}),
                 CheckNode(
                     name="return_bowl",

@@ -6,25 +6,16 @@ import json
 import re
 
 
-def normalized_actor_usd(entry, cache_dir=None):
+def normalized_actor_usd(entry, cache_dir=None, *, open_source=None):
     from pxr import Usd, UsdGeom, UsdPhysics
 
     family = str(entry.metadata.get("model_name", ""))
     model_id = str(entry.metadata.get("model_id", ""))
     if not family or not model_id:
         return entry.resource.usd_path
-    source = Usd.Stage.Open(str(entry.resource.usd_path))
+    source = open_source(entry.resource.usd_path) if open_source else Usd.Stage.Open(str(entry.resource.usd_path))
     if source is None:
         raise ValueError(f"Cannot open {entry.resource.usd_path}")
-    candidates = [
-        str(p.GetPath())
-        for p in source.Traverse()
-        if family in p.GetName()
-        and re.search(r"(?<!\d)" + re.escape(model_id) + r"(?!\d)", p.GetName())
-    ]
-    rigid = entry.metadata.get("physics", "rigid") == "rigid"
-    if not candidates and not rigid:
-        return entry.resource.usd_path
     dependencies = [
         (
             layer.realPath,
@@ -51,6 +42,15 @@ def normalized_actor_usd(entry, cache_dir=None):
     target = directory / (key + ".usdc")
     if target.exists():
         return target
+    candidates = [
+        str(p.GetPath())
+        for p in source.Traverse()
+        if family in p.GetName()
+        and re.search(r"(?<!\d)" + re.escape(model_id) + r"(?!\d)", p.GetName())
+    ]
+    rigid = entry.metadata.get("physics", "rigid") == "rigid"
+    if not candidates and not rigid:
+        return entry.resource.usd_path
     # Flatten resolves asset paths and lets NamespaceEditor update joint and material
     # relationship targets together with the renamed prims.
     layer = source.Flatten()

@@ -10,10 +10,10 @@ The first exercise loads a shelf, advances three steps with the robot idle and p
 
 Use Linux, an NVIDIA RTX GPU, Git LFS, `uv` and a Python 3.12 environment with **Isaac Sim and Isaac Lab already installed**. The reference setup uses Isaac Sim 6.1, Isaac Lab 3.0.0, PyTorch 2.11.0+cu128 and Warp 1.17.0. Activate that environment first. For headless use, set `OMNI_KIT_ACCEPT_EULA=YES` only after accepting the Isaac Sim terms.
 
-Clone the benchmark at the revision selected by RoboEvolve. Run the rest of this guide from the RoboEvolve root. For an existing checkout, use `git submodule update --init --recursive` there.
+Clone the benchmark at the revision selected by RoboEvolve. Run the rest of this guide from the RoboEvolve root. For an existing checkout, use `git submodule update --init -- plugin/RoboRSIBench` there.
 
 ```bash
-git clone --recurse-submodules https://github.com/Scalelab-Evolve/RoboEvolve.git
+git clone --recurse-submodules=plugin/RoboRSIBench https://github.com/Scalelab-Evolve/RoboEvolve.git
 cd RoboEvolve
 GIT_LFS_SKIP_SMUDGE=1 git clone https://www.modelscope.cn/datasets/byml2024/RoboRSIBenchAssets.git assets
 (cd assets && git lfs install --local && git lfs pull && sha256sum --quiet -c SHA256SUMS)
@@ -101,3 +101,18 @@ Follow the [evaluation tutorial](https://github.com/Scalelab-Evolve/RoboRSIBench
 To connect your own model, follow the [policy integration guide](https://github.com/Scalelab-Evolve/RoboRSIBench/blob/main/docs/policy.md) and test a single supermarket task.
 
 [Apache 2.0 license](LICENSE) · [Asset credits and terms](https://www.modelscope.cn/datasets/byml2024/RoboRSIBenchAssets)
+
+## Isaac Lab path lookup and OVRTX checks
+
+Identify the Isaac Lab source checkout used by the runtime. The patches below cover USD lookup, camera row order, rigid-body and camera path resolution, and heterogeneous Newton shapes. Apply the camera row-order patch before camera resource paths. Check compatibility first. Skip each patch that is already applied or fails the check, then restart Kit after changes.
+
+```bash
+sdk="${ISAACLAB_ROOT:-$PWD/.cache/IsaacLab}"
+for patch in isaaclab-direct-prim-lookup isaaclab-camera-row-order isaaclab-camera-resource-paths \
+  isaaclab-physx-resource-paths isaaclab-newton-heterogeneous-shapes isaaclab-newton-frame-paths; do
+  file="$PWD/script/patches/$patch.patch"
+  git -C "$sdk" apply --check "$file" && git -C "$sdk" apply "$file"
+done
+```
+
+Start with `config/world/render/ovrtx.yml`. After a reset, verify that each environment shows its own current labels and displays. Check rigid-body scale against object bounds to catch double scaling. The task package includes the laboratory control diagrams. Review GPU indices and the environment count per worker before using the multi-GPU example `ovrtx_256.yml`.

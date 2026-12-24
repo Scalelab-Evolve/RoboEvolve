@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from roboevolve.utils.usd_structure import schema_prims
+
 LIQUID_COLOR = (0.30, 0.66, 0.90)
 TUBE_WALL_ASSET = "objects/rigid/autobio_centrifuge_tube_1p5ml_body/0/object.usd"
 
@@ -21,7 +23,7 @@ def liquid_fill_geometry(meshplane, cavity, volume, *, normal=(0.0, 0.0, 1.0)):
 
 
 def declare_liquid_fill(prim, stage, geometry, assets_root):
-    from pxr import Gf, Usd, UsdGeom, UsdShade
+    from pxr import Gf, UsdGeom, UsdShade
 
     # Use the same preview material as the C2 wall. A stronger binding on
     # Visuals supersedes the 50 mL asset's textured MDL glass binding.
@@ -32,10 +34,8 @@ def declare_liquid_fill(prim, stage, geometry, assets_root):
     UsdShade.MaterialBindingAPI.Apply(visuals).Bind(wall_material, UsdShade.Tokens.strongerThanDescendants)
     shader, _, _ = wall_material.ComputeSurfaceSource()
     opacity = shader.GetInput("opacity").Get()
-    for child in Usd.PrimRange(visuals):
-        wall = UsdGeom.Gprim(child)
-        if wall:
-            wall.CreateDisplayOpacityAttr([opacity])
+    for child in schema_prims(visuals, UsdGeom.Gprim):
+        UsdGeom.Gprim(child).CreateDisplayOpacityAttr([opacity])
 
     points, walls, surface = geometry
     mesh = UsdGeom.Mesh.Define(stage, prim.GetPath().AppendChild("liquid_fill"))
@@ -89,7 +89,7 @@ def _bind_liquid(mesh):
 
 
 def _bind_plastic(visual):
-    from pxr import Sdf, Usd, UsdGeom
+    from pxr import Sdf, UsdGeom
 
     _preview_material(
         visual,
@@ -99,10 +99,9 @@ def _bind_plastic(visual):
         roughness=0.18,
         ior=1.43,
     )
-    for child in Usd.PrimRange(visual):
-        if child.IsA(UsdGeom.Gprim):
-            UsdGeom.Gprim(child).CreateDisplayOpacityAttr().Set([0.09])
-            child.CreateAttribute("primvars:doNotCastShadows", Sdf.ValueTypeNames.Bool).Set(True)
+    for child in schema_prims(visual, UsdGeom.Gprim):
+        UsdGeom.Gprim(child).CreateDisplayOpacityAttr().Set([0.09])
+        child.CreateAttribute("primvars:doNotCastShadows", Sdf.ValueTypeNames.Bool).Set(True)
 
 
 def _write_mesh(mesh, points, walls, surface):
@@ -163,10 +162,10 @@ def _tip_geometry():
 
 
 def configure_pipette(prim, stage, *, configure):
-    from pxr import Usd, UsdGeom
+    from pxr import UsdGeom
 
     configure(prim, stage, collision_masks={}, disable_gravity=True)
-    (tip,) = (child for child in Usd.PrimRange(prim) if child.GetName() == "tool_tip_pipette_tip")
+    (tip,) = schema_prims(prim, "tool_tip_pipette_tip")
     _bind_plastic(tip.GetChild("tool_tip_pipette_tip_visual_visual"))
     mesh = UsdGeom.Mesh.Define(stage, tip.GetPath().AppendChild("aspirated_liquid"))
     mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
@@ -187,11 +186,11 @@ class AspirationVisuals:
 
     def _bind(self):
         from isaaclab.sim import get_current_stage
-        from pxr import Usd, UsdGeom
+        from pxr import UsdGeom
 
         stage = get_current_stage()
         robot = self.world.robot_manager.get("pipette_arm").prim_paths[self.env_id]
-        (fill,) = (p for p in Usd.PrimRange(stage.GetPrimAtPath(robot)) if p.GetName() == "aspirated_liquid")
+        (fill,) = schema_prims(stage.GetPrimAtPath(robot), "aspirated_liquid")
         self.tip = UsdGeom.Mesh(fill)
         self.meshes = {}
         for identity, sample in self.samples.items():

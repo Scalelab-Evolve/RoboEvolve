@@ -23,6 +23,7 @@ from .common import (
     BENCH_HEIGHT,
     FIXED_RACK,
     RACK_FLOOR,
+    RACK_RIM,
     SEAT_LAYOUTS,
     TUBE_ML,
     UPRIGHT_COSINE,
@@ -192,6 +193,28 @@ class CapInitialPosture:
         goal[:3, 3] = inv @ (pos - np.array(base[:3]))
         return self.chain.solve(goal, q, tolerance=1e-7, iterations=55)
 
+    def _clears_upper_arm(self, q):
+        # Work in the upper arm frame. The UR5e shoulder and upper arm capsules
+        # have radii 60 and 50 mm. Sweep the wrist and 2F85 back to its base.
+        # Sample the wrist and hand axis at roughly 10 mm intervals. An
+        # 80 mm envelope covers the fingers and the gaps between samples.
+        pose = np.eye(4)
+        for origin, _, axis, joint in self.chain.segments:
+            if joint in (0, 1, -1):
+                continue
+            pose = pose @ origin
+            pose[:3, :3] = pose[:3, :3] @ Rotation.from_rotvec(q[joint] * axis).as_matrix()
+            if joint == 4:
+                wrist = pose[:3, 3]
+            if joint == 5:
+                flange = pose[:3, 3]
+                tip = flange + 0.25 * pose[:3, 1]
+        points = np.vstack((np.linspace(wrist, flange, 11), np.linspace(flange, tip, 24)))
+        shoulder = np.clip(points, [0, -0.10, 0], [0, 0.02, 0])
+        arm = np.clip(points, [0, 0, 0], [0, 0, 0.4])
+        return (np.linalg.norm(points - shoulder, axis=1).min() > 0.140
+                and np.linalg.norm(points - arm, axis=1).min() > 0.130)
+
     def side_grasp(self):
         pos = self.meet + [0, 0, BODY_Z]
         base = MOUNTS[self.holder]
@@ -199,13 +222,15 @@ class CapInitialPosture:
         mount = 0 if base[0] < 0 else -pi / 2
         seed = np.array([3.198, -1.193, 2.772, -1.579, -0.467, -pi / 2])
         seed[0] = (seed[0] + az + 0.049 - mount + pi) % (2 * pi) - pi
-        for skew in (33, 50, 70, 90, -50):
+        for skew in (33, 50, 70, 90, -50, 110, -90, 135, -120):
             rot = zrot(az + np.deg2rad(skew)) @ np.array([[0.0, 0.0, 1.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]])
             try:
-                return self.solve(self.holder, pos, rot, seed)
+                candidate = self.solve(self.holder, pos, rot, seed)
             except ValueError:
                 continue
-        raise WaypointPlanningError("No horizontal tube grasp in reach")
+            if not self.close or self._clears_upper_arm(candidate):
+                return candidate
+        raise WaypointPlanningError("No clear horizontal tube grasp in reach")
 
     def overhead(self, pos):
         base = MOUNTS[self.turner]
@@ -300,6 +325,8 @@ class A_TurnTubeCap(BaseLabTask):
         self.solver_options = {
             "jacobian": "sparse",
             "noslip_iterations": 0,
+            "nconmax": 1024,
+            "njmax": 4096,
             **(solver_options or {}),
         }
         self.include_sensors = include_sensors
@@ -308,6 +335,9 @@ class A_TurnTubeCap(BaseLabTask):
         self.turn_history = {}
 
     def create_session(self, world, **options):
+        # Keep the physical margin and explicit contact pairs. A 10 mm
+        # inactive shell otherwise spans several rack holes and thread teeth.
+        world.cfg.sim.physics.default_shape_cfg.gap = 0.0
         # Keep contact control at the physical rate, independent of video cadence.
         if hasattr(self, "servo_decimation"):
             self.cfg.decimation = world.cfg.decimation = self.servo_decimation
@@ -316,6 +346,7 @@ class A_TurnTubeCap(BaseLabTask):
 
     def configure_world(self, cfg):
         super().configure_world(cfg)
+        cfg.decimation = self.servo_decimation
         if len(self.episode_ids) != 1:
             raise ValueError("The cap station needs one World per episode")
 
@@ -392,7 +423,7 @@ class A_TurnTubeCap(BaseLabTask):
                 {joints[key].rsplit("/", 1)[-1]: float(value) for key, value in initial.items()}
             )
             self.create_robot(cfg)
-            finger_paths[role] = ur5e_pad_paths(self.asset_resources.assets_root, robot=role)
+            finger_paths[role] = ur5e_pad_paths(self.asset_resources, robot=role)
         return finger_paths
 
     def _declare_samples(self, ep, layout, finger_paths, inks):
@@ -536,17 +567,14 @@ class A_TurnTubeCap(BaseLabTask):
     def _track_turn(self, observation, retained, sample, gap):
         r = sample.relative
         yaw = torch.atan2(r[:, 1, 0] - r[:, 0, 1], r[:, 0, 0] + r[:, 1, 1])
-        pads = observation.read(PADS)
-        touched = (pads[:, self.cap_pads] > 0).any(1)
-        step = observation.metadata["physics_step"]
+        step = observation.metadata["revision"]
         episodes = observation.metadata["episode_ids"]
-        for env_id, retained_now, engaged_now, angle, axial, touch in zip(
+        for env_id, retained_now, engaged_now, angle, axial in zip(
             observation.env_ids,
             retained.tolist(),
             sample.engaged.tolist(),
             yaw.tolist(),
             gap[:, 2].tolist(),
-            touched.tolist(),
             strict=True,
         ):
             episode = episodes[env_id]
@@ -569,7 +597,6 @@ class A_TurnTubeCap(BaseLabTask):
             self.turn_history[env_id] = replace(
                 current,
                 best=max(current.peak, prior.best if same else 0.0),
-                touched=(same and prior.touched) or (retained_now and touch),
             )
 
     def _advance_thread(self, prior, current):
@@ -616,7 +643,7 @@ class A_TurnTubeCap(BaseLabTask):
     def _outside_rack(self, observation, sample):
         rack = Pose(observation.read("actor/source_rack/pose").to(sample.tube.p))
         local = (rack.R.transpose(1, 2) @ (sample.tube.p - rack.p).unsqueeze(-1)).squeeze(-1)
-        return (local[:, 2] > 0.033) | (local[:, 0].abs() > 0.120) | (local[:, 1].abs() > 0.066)
+        return (local[:, 2] > RACK_RIM) | (local[:, 0].abs() > 0.120) | (local[:, 1].abs() > 0.066)
 
     def _opening_stage(self, observation, *, current):
         sample = self._measure(observation)
@@ -629,8 +656,6 @@ class A_TurnTubeCap(BaseLabTask):
                 stages.append("lift")
             elif motion.best > 0 and current != "turn":
                 stages.append("turn")
-            elif motion.touched and current == "grasp":
-                stages.append("contact")
             else:
                 stages.append(None)
         return stages
@@ -677,8 +702,7 @@ class A_TurnTubeCap(BaseLabTask):
             confirmed.append(seated)
         seated = closed.new_tensor(confirmed)
         # Eliminate round-off at integer scores after subtracting two world heights.
-        contact = progress.new_tensor([self.turn_history[env].touched for env in observation.env_ids])
-        points = torch.maximum(5 * contact, torch.floor(60 * progress + 1e-10))
+        points = torch.floor(60 * progress + 1e-10)
         elevated = sample.tube.p[:, 2] > BENCH_HEIGHT + 0.005
         return points + 20 * seated, seated & sample.steady & elevated
 
@@ -699,14 +723,8 @@ class A_TurnTubeCap(BaseLabTask):
                     CheckNode(
                         "grasp",
                         score=0,
-                        targets=("contact", "turn", "lift"),
-                        transition=partial(self._opening_stage, current="grasp"),
-                    ),
-                    CheckNode(
-                        "contact",
-                        score=20,
                         targets=("turn", "lift"),
-                        transition=partial(self._opening_stage, current="contact"),
+                        transition=partial(self._opening_stage, current="grasp"),
                     ),
                     CheckNode(
                         "turn",
@@ -718,7 +736,7 @@ class A_TurnTubeCap(BaseLabTask):
                         "lift",
                         score=20,
                         progress=0.2,
-                        transitions={"hold": self._opening_lifted},
+                        transitions={FINISH: self._opening_stable, "hold": self._opening_lifted},
                     ),
                     CheckNode(
                         "hold",

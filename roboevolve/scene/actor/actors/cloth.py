@@ -21,9 +21,10 @@ class ClothCfg(BaseActorCfg):
 
 
 def configure_cloth(prim, stage):
-    from pxr import Usd, UsdGeom, UsdPhysics
+    from pxr import UsdGeom, UsdPhysics
+    from roboevolve.utils.usd_structure import schema_prims
 
-    for child in Usd.PrimRange(prim):
+    for child in schema_prims(prim, (UsdGeom.BasisCurves, UsdPhysics.CollisionAPI)):
         # Authored constraint curves are solver input, not visual cloth strands.
         if child.IsA(UsdGeom.BasisCurves):
             UsdGeom.Imageable(child).MakeInvisible()

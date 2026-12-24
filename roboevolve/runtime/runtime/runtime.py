@@ -602,8 +602,6 @@ class Runtime:
                     raise ValueError("Final waits require a separate round")
                 if any(isinstance(c, Wait) and c.physical for c in command.commands):
                     raise ValueError("Physical waits require a separate round")
-                if len(actions) > 1:
-                    raise ValueError("Runtime accepts one composed robot action per World per round")
                 if any(isinstance(c, UpdateResetState) for c in command.commands) and any(
                     isinstance(c, (ActionCommand, Wait)) for c in command.commands
                 ):
@@ -667,8 +665,10 @@ class Runtime:
                     else:
                         world.apply_interaction(child)
                         steps = max(steps, 1)
-                for action in actions:
-                    world.apply_action(action)
+                if len(actions) == 1:
+                    world.apply_action(actions[0])
+                elif actions:
+                    world.action_manager.submit_many(actions)
                 for index in range(steps):
                     step(f"batch:{index:04d}")
                 observation = self._command_snapshot(keys, on_state, command)

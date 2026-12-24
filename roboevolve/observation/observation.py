@@ -87,6 +87,15 @@ class ObservationView:
         return self._observation.read(requested[0] if isinstance(key, str) else requested, world_ids, env_ids,
                                       target_device=target_device)
 
+    def submit_camera_shards(self, keys, *, env_ids=None):
+        """Submit only the native camera channels exposed by this view."""
+        names = (keys,) if isinstance(keys, str) else tuple(keys)
+        if not self._admin and self._allowed_keys is not None:
+            denied = set(names) - self._allowed_keys
+            if denied:
+                raise ObservationAccessError(f"Fields are not allowed: {sorted(denied)!r}")
+        return self._observation.submit_camera_shards(names, env_ids=env_ids)
+
     def get(self, key: str, default: Any = None) -> Any:
         try:
             return self.read(key)
@@ -205,6 +214,17 @@ class Observation:
             return self._manager.read_many(names, world_ids=world_ids, env_ids=env_ids,
                                            observation=self, target_device=target_device)
         return {name: self.read(name, world_ids, env_ids, target_device=target_device) for name in names}
+
+    def submit_camera_shards(self, keys, *, env_ids=None):
+        """Return a Future mapping resident environment tuples to device-local image fields."""
+        if self._manager is None:
+            raise RuntimeError("Camera shards require an Observation bound to a local World")
+        names = (keys,) if isinstance(keys, str) else tuple(dict.fromkeys(keys))
+        if not self._admin and self._allowed_keys is not None:
+            denied = set(names) - self._allowed_keys
+            if denied:
+                raise ObservationAccessError(f"Fields are not allowed: {sorted(denied)!r}")
+        return self._manager.submit_camera_shards(names, world_ids=self._world_ids, env_ids=env_ids)
 
     @staticmethod
     def _select(value: Any, env_ids: Any) -> Any:

@@ -36,8 +36,8 @@ class ActionManager:
         self._remote_env_nums: dict[str, int] = {}
         self._remote_submitters: dict[str, Callable[[ActionCommand], Any]] = {}
         self._remote_interaction_submitters: dict[str, Callable[[Any], Any]] = {}
-        self._pending: dict[str, ActionCommand] = {}
-        self._active: dict[str, tuple[ActionCommand, int]] = {}
+        self._pending: dict[str, tuple[ActionCommand, ...]] = {}
+        self._active: dict[str, tuple[tuple[ActionCommand, ...], int]] = {}
         self._interactions: dict[str, deque[Any]] = {}
         self._lock = RLock()
         if world is not None:
@@ -112,7 +112,7 @@ class ActionManager:
             self._validate_command(command)
             submitter = self._remote_submitters.get(command.world)
             if submitter is None:
-                self._pending[command.world] = command
+                self._pending[command.world] = (command,)
             else:
                 # Transport-backed worlds own their native queue.  The
                 # callback only enqueues there; it never advances physics.
@@ -143,18 +143,22 @@ class ActionManager:
             return ()
         if any(not isinstance(command, ActionCommand) for command in values):
             raise TypeError("submit_many expects ActionCommand values")
-        worlds = {command.world for command in values if isinstance(command, ActionCommand)}
-        if len(worlds) != len(values):
-            raise ValueError("submit_many accepts at most one command per World")
+        batches = {}
         with self._lock:
             for command in values:
                 self._validate_command(command)
-            remote = [(command, self._remote_submitters.get(command.world)) for command in values]
-            for command, submitter in remote:
+                batch = batches.setdefault(command.world, {})
+                if command.robot_name in batch:
+                    raise ValueError("Batch actions must be composed per robot")
+                if batch and command.world in self._remote_submitters:
+                    raise ValueError("Remote multi-robot commands require a Runtime CommandBatch")
+                batch[command.robot_name] = command
+            for world, batch in batches.items():
+                submitter = self._remote_submitters.get(world)
                 if submitter is None:
-                    self._pending[command.world] = command
+                    self._pending[world] = tuple(batch.values())
                 else:
-                    submitter(command)
+                    submitter(next(iter(batch.values())))
         return values
 
     def begin_step(self, world_id: str) -> None:
@@ -174,16 +178,14 @@ class ActionManager:
             active = self._active.get(world_id)
         if active is None:
             return
-        command, cursor = active
+        commands, cursor = active
         index = cursor + substep
-        if index >= command.duration:
-            return
-        if command.world != world_id:
-            raise ValueError("Action command world does not match its registered World")
         robot_manager = world.robot_manager
         if robot_manager is None:
             raise RuntimeError(f"World {world_id!r} has no RobotManager")
-        robot_manager.apply_action(command, substep=index)
+        for command in commands:
+            if index < command.duration:
+                robot_manager.apply_action(command, substep=index)
 
     def finish_step(self, world_id: str, count: int) -> None:
         if world_id in self._remote_submitters:
@@ -193,11 +195,12 @@ class ActionManager:
             active = self._active.get(world_id)
             if active is None:
                 return
-            command, cursor = active
+            commands, cursor = active
             cursor += count
-            self._active[world_id] = (command, cursor)
-            if cursor >= command.duration:
+            if all(cursor >= command.duration for command in commands):
                 self._active.pop(world_id, None)
+            else:
+                self._active[world_id] = (commands, cursor)
 
     def submit_interaction(self, world_id: str, interaction: Any) -> Any:
         remote_submitter = self._remote_interaction_submitters.get(world_id)

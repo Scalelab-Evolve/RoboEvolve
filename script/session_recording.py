@@ -278,7 +278,7 @@ class SessionRecording:
                 request, keys, env_ids = pending
                 images = request.result()
                 for key in keys:
-                    partition["data"][key] = images[key.split("/")[1]][list(env_ids)]
+                    partition["data"][key] = images[key.split("/")[1]][list(env_ids)].cpu()
         for name, writer in self._writers.items():
             try:
                 selected = select_frame(frame, self.dataset_specs[name])

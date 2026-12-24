@@ -59,7 +59,12 @@ class SessionInterpreter:
     def _validate_command(self, command, session, call):
         if not isinstance(command, (ActionCommand, Interaction)):
             raise TypeError("Tools may yield only ActionCommand or Interaction")
-        if isinstance(command, ActionCommand):
+        if isinstance(command, CommandBatch):
+            if self.scheduler is not None or not all(isinstance(c, ActionCommand) for c in command.commands):
+                raise ValueError("Explicit tool batches require actions in an unscheduled Session")
+            for child in command.commands:
+                self._validate_command(child, session, call)
+        elif isinstance(command, ActionCommand):
             if command.world != session.world_id or command.envs != call.env_ids:
                 raise ValueError("Session actions must target the complete selected world/env batch in order")
             if len(call.env_ids) > 1 and any(value.ndim != 3 or value.shape[1] != len(call.env_ids)

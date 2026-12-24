@@ -44,12 +44,13 @@ def _convex_vertices(vertices):
 
 def usd_collision_geometry(stage, root_path):
     from pxr import Usd, UsdGeom, UsdPhysics
+    from roboevolve.utils.usd_structure import schema_prims
     root = stage.GetPrimAtPath(root_path)
     cache = UsdGeom.XformCache()
     inverse = cache.GetLocalToWorldTransform(root).GetInverse()
     vertices = []
-    for prim in Usd.PrimRange(root):
-        if not prim.HasAPI(UsdPhysics.CollisionAPI) or not UsdPhysics.CollisionAPI(prim).GetCollisionEnabledAttr().Get():
+    for prim in schema_prims(root, UsdPhysics.CollisionAPI):
+        if not UsdPhysics.CollisionAPI(prim).GetCollisionEnabledAttr().Get():
             continue
         if prim.IsA(UsdGeom.Mesh):
             points = np.asarray(UsdGeom.Mesh(prim).GetPointsAttr().Get())

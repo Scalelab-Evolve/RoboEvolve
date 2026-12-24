@@ -33,26 +33,6 @@ DEFAULT_OBSERVATION_KEYS = (
 )
 
 
-ALOHA_POLICY_KEYS = (
-    "view/description", "view/arms", "view/kinematics",
-    "robot/robot/embodiment", "robot/robot/qpos", "robot/robot/qvel", "robot/robot/target_qpos",
-    "robot/robot/chassis/pose",
-    *(f"robot/robot/link/{link}/pose" for link in ("fl_base_link", "fl_link6", "fr_base_link", "fr_link6")),
-    *(f"sensor/{name}/{field}" for name in ("head_camera", "left_camera", "right_camera")
-      for field in ("rgb", "depth", "intrinsic_matrices", "pos_w", "quat_w_world")),
-    "sensor/review_camera/rgb", "sensor/third_view_camera/rgb", "sensor/body_camera/rgb",
-)
-
-LAB_POLICY_KEYS = (
-    "view/description", "view/arms", "view/kinematics",
-    "robot/*/embodiment", "robot/*/qpos", "robot/*/qvel", "robot/*/target_qpos", "robot/*/link/*/pose",
-    *(f"sensor/{name}/rgb" for name in (
-        "head_camera", "left_camera", "right_camera", "wrist_camera", "review_camera", "overview",
-        "pick_row_camera", "sampling_view", "rearrangement_view", "process_view",
-    )),
-)
-
-
 def validate_model_ids(value):
     """Validate numeric model choices used by actor declarations."""
     if value is None:
@@ -120,7 +100,6 @@ class TaskCfg(WorldCfg):
     scheduling: str = "sync"
     # Explicit default scopes: no camera/render fields are acquired implicitly.
     observation_keys: list[str] = field(default_factory=lambda: list(DEFAULT_OBSERVATION_KEYS))
-    policy_available_keys: list[str] = field(default_factory=list)
 
 
 def assign_episode_ids(cfg, worlds):
@@ -146,21 +125,21 @@ class BaseTask(ABC):
 
     _check = None
     instruction_text = ""
-    default_policy_keys = ()
+    policy_available_entity: tuple[str, ...] = ()
 
     def instruction(self, env_id: int) -> str:
         """Describe the current episode for the selected environment."""
         return self.instruction_text
 
-    @property
-    def policy_available_keys(self):
-        """Native observation patterns and derived views available to a policy."""
-        return tuple(self.cfg.policy_available_keys)
-
     def resolve_policy_keys(self, available):
-        """Expand declared patterns against the fields the current World provides."""
-        return tuple(key for key in available
-                     if any(fnmatchcase(key, pattern) for pattern in self.policy_available_keys))
+        """Select native fields by exact entity identity. The evaluator selects channels."""
+        entities = set(self.policy_available_entity)
+        return tuple(
+            key for key in available
+            if len(parts := key.split("/", 2)) == 3
+            and parts[0] in {"robot", "sensor", "actor"}
+            and f"{parts[0]}/{parts[1]}" in entities
+        )
 
     @property
     def resource_root(self) -> Path:
@@ -377,8 +356,6 @@ class BaseTask(ABC):
         from roboevolve.runtime import EnvBuilder
 
         self.cfg = cfg if cfg is not None else TaskCfg().to_config()
-        if not self.cfg.policy_available_keys:
-            self.cfg.policy_available_keys = list(self.default_policy_keys)
         from plugin.randomizer.scene import declare_actor, declare_robot, resolve_native_pose
         self.env_builder = EnvBuilder(architecture=self.declare_architecture,
             actor_resolver=declare_actor, robot_resolver=declare_robot, pose_resolver=resolve_native_pose)

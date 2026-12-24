@@ -1,6 +1,5 @@
 """Search three initially closed island drawers for the requested item."""
 
-import json
 from functools import cached_property, partial
 
 import torch
@@ -13,17 +12,16 @@ from task.registry import task
 from .base_kitchen_task import BaseKitchenTask
 from .common import (
     ASSETS,
-    ISLAND_SURFACE,
     ITEMS,
-    MAX_STABILITY_UPDATES,
     RESTING_ORIENTATION,
     TABLE_BOUNDS,
     KitchenCheck,
     add_drawer_item,
     countertop_placement,
     drawer_geometry,
+    drawer_item_geometry,
     drawers_shut,
-    stable_poses,
+    stable_countertop_placement,
 )
 
 NAMES = ITEMS
@@ -107,14 +105,12 @@ class SearchDrawers(BaseKitchenTask):
 
     def __init__(self, *, target=None, include_sensors=True, **options):
         super().__init__(include_sensors=include_sensors, **options)
+        self.cfg.observation_keys += ("actor/pepper/bbox", "actor/trash_roll/bbox", "actor/spice_packet/bbox")
         self.target = "spice_packet" if target == "spice_bag" else target
         if self.target is not None and self.target not in NAMES:
             raise ValueError(f"target must be one of {NAMES}")
         self.drawers = drawer_geometry()
-        self.sizes = {
-            name: json.loads((ASSETS / f"rigid/kitchen/{name}/metadata.json").read_text())["size"]
-            for name in NAMES
-        }
+        self.sizes, self.centers = drawer_item_geometry(ASSETS / "rigid/kitchen", NAMES)
         self.stability = {}
         self.cfg.observation_keys += [
             "actor/*/qpos",
@@ -174,7 +170,7 @@ class SearchDrawers(BaseKitchenTask):
                 collision_exclusions=("drawer_0", "drawer_1", "drawer_2"),
                 configure_prim=configure_body,
             )
-            self.contact_sensor(f"{name}_island", name, [ISLAND_SURFACE])
+            self.track_finger_contacts(name)
 
     def clear_history(self, session):
         for env in session.env_ids:
@@ -197,16 +193,14 @@ class SearchDrawers(BaseKitchenTask):
             names = [self.assignment(env)[0] for env in obs.env_ids]
             poses, valid = countertop_placement(self, obs, names)
             valid &= drawers_shut(obs, range(3))
-            return stable_poses(obs, poses[:, None], valid, self.stability, steps=MAX_STABILITY_UPDATES, updates=True,
-                                dt=getattr(self, "step_seconds", 1 / 60), distance=0.003)
+            return stable_countertop_placement(obs, poses, valid, self.stability)
         rows = []
         for row, env in enumerate(obs.env_ids):
             name, slots, _ = self.assignment(env)
             obj = NAMES.index(name)
             drawer = slots[obj] // 3
             spec = self.drawers[drawer]
-            hull = self.object_hull(obs, NAMES[obj], row)
-            bottom = hull[:, 2].amin()
+            bottom = obs.read(f"actor/{name}/bbox")[row, 0, 2]
             floor = spec["origin"][2] + spec["floor"]
             outside = bottom > spec["origin"][2] + spec["rim"] + 0.004
             q = torch.stack([obs.read(f"actor/drawer_{d}/qpos")[row, 0] for d in range(3)])
@@ -225,6 +219,10 @@ class SearchDrawers(BaseKitchenTask):
             else:
                 raise ValueError(phase)
             rows.append(bool(passed))
+        if phase == "outside" and not all(rows):
+            names = [self.assignment(env)[0] for env in obs.env_ids]
+            _, on_counter = countertop_placement(self, obs, names)
+            return [clear or placed for clear, placed in zip(rows, on_counter.tolist())]
         return rows
 
     @cached_property

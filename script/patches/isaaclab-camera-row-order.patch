@@ -1,0 +1,18 @@
+diff --git a/source/isaaclab/isaaclab/sensors/camera/camera.py b/source/isaaclab/isaaclab/sensors/camera/camera.py
+index 98b6063a..8490ac1e 100644
+--- a/source/isaaclab/isaaclab/sensors/camera/camera.py
++++ b/source/isaaclab/isaaclab/sensors/camera/camera.py
+@@ -693,7 +693,12 @@ class Camera(SensorBase):
+         # references to prims located in the stage.
+         sim_ctx.render_context.ensure_prepare_stage(self.stage, self._num_envs)
+ 
+-        self._view = FrameView(self.cfg.prim_path, device=self._device, stage=self.stage)
++        # Heterogeneous Newton clone groups may expand a regex in prototype order.
++        # Bind poses in the same concrete order as the renderer's camera rows.
++        frame_paths = self.cfg.prim_path
++        if cam_paths and "newton" in sim_ctx.physics_manager.__name__.lower():
++            frame_paths = list(cam_paths)
++        self._view = FrameView(frame_paths, device=self._device, stage=self.stage)
+         # Check that sizes are correct
+         if self._view.count != self._num_envs:
+             raise RuntimeError(

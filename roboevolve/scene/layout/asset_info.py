@@ -95,13 +95,14 @@ class AssetInfoBatch:
 
 def canonical_body_path(resource, *, resources):
     """Validate the body frame; ActorResource returns its normalized runtime path."""
-    from pxr import Usd, UsdGeom, UsdPhysics
+    from pxr import UsdGeom, UsdPhysics
+    from roboevolve.utils.usd_structure import schema_prims
 
     path = resources.prepare_actor(resource).resource.usd_path if isinstance(resource, ActorResource) else resource.usd_path
     resource = resource.resource if isinstance(resource, ActorResource) else resource
-    stage = Usd.Stage.Open(str(path))
+    stage = resources.source_stage(path)
     root = stage.GetPrimAtPath(resource.source_prim_path)
-    bodies = [p for p in Usd.PrimRange(root) if p.HasAPI(UsdPhysics.RigidBodyAPI)]
+    bodies = list(schema_prims(root, UsdPhysics.RigidBodyAPI))
     if len(bodies) != 1:
         raise ValueError(f"{resource.usd_path}: expected exactly one rigid body")
     matrix = torch.tensor(UsdGeom.XformCache().GetLocalToWorldTransform(bodies[0]), dtype=torch.float64).T

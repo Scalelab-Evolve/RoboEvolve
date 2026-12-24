@@ -1,0 +1,186 @@
+diff --git a/source/isaaclab/isaaclab/sim/utils/queries.py b/source/isaaclab/isaaclab/sim/utils/queries.py
+index 70c6e43d..2e8d6ac2 100644
+--- a/source/isaaclab/isaaclab/sim/utils/queries.py
++++ b/source/isaaclab/isaaclab/sim/utils/queries.py
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ 
+ import logging
+ import re
++from collections import deque
+ from collections.abc import Callable, Iterator
+ from typing import TYPE_CHECKING
+ 
+@@ -27,6 +28,11 @@ _CHARACTER_CLASS = re.compile(r"\[\^?[^]]*\]")
+ _SEGMENT_WILDCARD = re.compile(r"\[\^/\][*+]|\.\*")
+ """Matches the ways an expression spells "anything within one path segment"."""
+ 
++_CLONE_PATH = re.compile(
++    r"(?P<parent>(?:/[A-Za-z_]\w*)*)/(?P<name>\w*\[\^/\][+*]\w*)(?P<suffix>(?:/[A-Za-z_]\w*)*)", re.ASCII
++)
++"""A single segment wildcard between concrete USD paths, e.g. /World/env_[^/]+/Robot."""
++
+ 
+ def path_expr_to_glob(path_expr: str) -> str:
+     """Convert a prim path expression to the glob syntax the physics engines accept.
+@@ -152,7 +158,7 @@ def get_first_matching_child_prim(
+ ) -> Usd.Prim | None:
+     """Recursively get the first USD Prim at the path string that passes the predicate function.
+ 
+-    This function performs a depth-first traversal of the prim hierarchy starting from
++    This function performs a breadth-first traversal of the prim hierarchy starting from
+     :attr:`prim_path`, returning the first prim that satisfies the provided :attr:`predicate`.
+     It optionally supports traversal through instance prims, which are normally skipped in standard USD
+     traversals.
+@@ -191,15 +197,15 @@ def get_first_matching_child_prim(
+         raise ValueError(f"Prim at path '{prim_path}' is not valid.")
+ 
+     # breadth-first search
+-    all_prims = [prim]
++    all_prims = deque([prim])
+     while all_prims:
+-        child_prim = all_prims.pop(0)
++        child_prim = all_prims.popleft()
+         if predicate(child_prim):
+             return child_prim
+         if traverse_instance_prims:
+-            all_prims += child_prim.GetFilteredChildren(Usd.TraverseInstanceProxies())
++            all_prims.extend(child_prim.GetFilteredChildren(Usd.TraverseInstanceProxies()))
+         else:
+-            all_prims += child_prim.GetChildren()
++            all_prims.extend(child_prim.GetChildren())
+     return None
+ 
+ 
+@@ -213,7 +219,7 @@ def get_all_matching_child_prims(
+ ) -> list[Usd.Prim]:
+     """Performs a search starting from the root and returns all the prims matching the predicate.
+ 
+-    This function performs a depth-first traversal of the prim hierarchy starting from
++    This function performs a breadth-first traversal of the prim hierarchy starting from
+     :attr:`prim_path`, returning all prims that satisfy the provided :attr:`predicate`. It optionally
+     supports traversal through instance prims, which are normally skipped in standard USD traversals.
+ 
+@@ -262,10 +268,10 @@ def get_all_matching_child_prims(
+         raise ValueError(f"Expected number of matches must be non-negative, got {expected_num_matches}.")
+ 
+     # breadth-first search over (prim, depth) pairs
+-    all_prims_queue = [(prim, 0)]
++    all_prims_queue = deque([(prim, 0)])
+     output_prims = []
+     while all_prims_queue:
+-        child_prim, current_depth = all_prims_queue.pop(0)
++        child_prim, current_depth = all_prims_queue.popleft()
+         if predicate(child_prim):
+             output_prims.append(child_prim)
+         if depth is None or current_depth < depth:
+@@ -273,7 +279,7 @@ def get_all_matching_child_prims(
+                 children = child_prim.GetFilteredChildren(Usd.TraverseInstanceProxies())
+             else:
+                 children = child_prim.GetChildren()
+-            all_prims_queue += [(child, current_depth + 1) for child in children]
++            all_prims_queue.extend((child, current_depth + 1) for child in children)
+ 
+     if expected_num_matches is not None and len(output_prims) != expected_num_matches:
+         matched = [prim.GetPath().pathString for prim in output_prims]
+@@ -306,7 +312,7 @@ def find_first_matching_prim(prim_path_regex: str, stage: Usd.Stage | None = Non
+         ValueError: If the prim path is not global (i.e: does not start with '/').
+     """
+     stage = get_current_stage() if stage is None else stage
+-    return next(_iter_matching_prims_in_subtree(prim_path_regex, stage.GetPseudoRoot()), None)
++    return next(_iter_matching_prims(prim_path_regex, stage.GetPseudoRoot()), None)
+ 
+ 
+ def split_path_expr(path_expr: str) -> list[str]:
+@@ -338,6 +344,46 @@ def matches_path_expr_prefix(path_expr: str, prim_path: str) -> bool:
+     return re.fullmatch(prefix_expr, prim_path) is not None
+ 
+ 
++def _iter_matching_prims(expression: str, root: Usd.Prim) -> Iterator[Usd.Prim]:
++    """Use USD lookups for concrete paths; preserve traversal order and the supplied subtree."""
++    from pxr import Sdf, Usd  # noqa: PLC0415
++
++    base = expression.removesuffix("(/.*)?")
++    if root and base.startswith("/") and (
++        base == "/" or all(Sdf.Path.IsValidIdentifier(segment) for segment in base[1:].split("/"))
++    ):
++        stage = root.GetStage()
++        path = Sdf.Path(base)
++        if path.HasPrefix(root.GetPath()):
++            prim = stage.GetPrimAtPath(path)
++            # Stage traversal never enters USD's internal prototype namespace.
++            if prim and (not prim.IsInPrototype() or root.IsInPrototype()):
++                if expression == base:
++                    yield prim
++                else:
++                    yield from _iter_matching_prims_in_subtree(expression, prim)
++        elif expression != base and root.GetPath().HasPrefix(path):
++            yield from _iter_matching_prims_in_subtree(expression, root)
++        return
++
++    if root and root.IsPseudoRoot() and (match := _CLONE_PATH.fullmatch(expression)):
++        stage = root.GetStage()
++        parent = stage.GetPrimAtPath(match["parent"] or "/")
++        if parent and not parent.IsInPrototype():
++            name_pattern = re.compile(match["name"])
++            suffix = match["suffix"]
++            if parent.IsPseudoRoot() and not suffix and name_pattern.fullmatch(""):
++                yield parent
++            for child in parent.GetFilteredChildren(Usd.TraverseInstanceProxies(Usd.PrimAllPrimsPredicate)):
++                if name_pattern.fullmatch(child.GetName()):
++                    prim = stage.GetPrimAtPath(child.GetPath().pathString + suffix) if suffix else child
++                    if prim:
++                        yield prim
++        return
++
++    yield from _iter_matching_prims_in_subtree(expression, root)
++
++
+ def _iter_matching_prims_in_subtree(prim_path_regex: str, root_prim: Usd.Prim) -> Iterator[Usd.Prim]:
+     """Yield full-path regex matches from an explicitly supplied subtree."""
+     from pxr import Usd  # noqa: PLC0415
+@@ -359,9 +405,8 @@ def find_matching_prims(prim_path_regex: str, stage: Usd.Stage | None = None) ->
+     The expression is a plain Python regular expression matched against the *whole* prim path.
+     Standard regex semantics apply: ``.`` matches any character including ``/``, so
+     ``/World/Robot/.*`` selects every descendant at any depth, while ``[^/]+`` confines a
+-    wildcard to a single path segment. Every prim on the stage is tested; the expression does not
+-    imply a traversal root or depth limit. The traversal includes inactive and undefined prims
+-    as well as instance proxies.
++    wildcard to a single path segment. Concrete paths use direct stage lookup. Results follow
++    stage traversal order, including inactive and undefined prims as well as instance proxies.
+ 
+     Args:
+         prim_path_regex: The regex expression for prim path.
+@@ -374,7 +419,7 @@ def find_matching_prims(prim_path_regex: str, stage: Usd.Stage | None = None) ->
+         ValueError: If the prim path is not global (i.e: does not start with '/').
+     """
+     stage = get_current_stage() if stage is None else stage
+-    return list(_iter_matching_prims_in_subtree(prim_path_regex, stage.GetPseudoRoot()))
++    return list(_iter_matching_prims(prim_path_regex, stage.GetPseudoRoot()))
+ 
+ 
+ def resolve_matching_prims_from_source(
+@@ -425,7 +470,7 @@ def resolve_matching_prims_from_source(
+         source_path, destination = sources[plan.topology.world_prototypes[index]], templates[index]
+         dest_expr = destination.format("[^/]+")
+         source_prim = get_current_stage().GetPrimAtPath(source_path)
+-        prims = _iter_matching_prims_in_subtree(source_path + matched.suffix, source_prim)
++        prims = _iter_matching_prims(source_path + matched.suffix, source_prim)
+         results = [(prim, dest_expr + prim.GetPath().pathString[len(source_path) :]) for prim in prims]
+     else:
+         # No clone plan, or ``path_expr`` is not owned by any plan row. Resolve from the stage
+@@ -461,7 +506,7 @@ def resolve_matching_prims_from_source(
+             trailing = segments[instance_seg + 1 :]
+             walk_root = instance_root + ("/" + "/".join(trailing) if trailing else "")
+             results = []
+-            for prim in find_matching_prims(walk_root):
++            for prim in _iter_matching_prims(walk_root, first.GetStage().GetPrimAtPath(instance_root)):
+                 path = prim.GetPath().pathString
+                 if path == instance_root or path.startswith(instance_root + "/"):
+                     results.append((prim, instance_expr + path[len(instance_root) :]))
+diff --git a/source/isaaclab/changelog.d/direct-stage-prim-lookup.changed.rst b/source/isaaclab/changelog.d/direct-stage-prim-lookup.changed.rst
+new file mode 100644
+index 00000000..4ae13fd7
+--- /dev/null
++++ b/source/isaaclab/changelog.d/direct-stage-prim-lookup.changed.rst
+@@ -0,0 +1 @@
++- Reduced USD lookup time for concrete paths, literal subtrees and single-segment clone expressions, including lookups during contact sensor initialization.

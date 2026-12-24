@@ -11,12 +11,14 @@ import torch
 
 from plugin.check import FINISH, Check
 from plugin.randomizer import jitter_xy
+from plugin.tool.check import height_tolerance
 from roboevolve.scene.actor import configure_body
 from task.registry import task
 from .common import (
-    AISLE_JITTER, AISLE_POSE, ASSET_ROOT, BaseSupermarketTask, DECK_NAMES, PAD_PATHS, Product,
-    RACK_Y, ShelfEpisode, ShelfObservations, TASK_ASSETS, date_label, milestone, sample_dates,
-    settled_states, slot,
+    SHELF_FRONT, hands_near_box,
+    AISLE_JITTER, AISLE_POSE, DECK_NAMES, RACK_Y, ASSET_ROOT, TASK_ASSETS, Product, ShelfEpisode, slot, date_label, sample_dates,
+    PAD_PATHS, BaseSupermarketTask, ShelfObservations,
+    milestone, settled_states,
 )
 
 
@@ -136,7 +138,6 @@ class C_GetDatedProduct(BaseSupermarketTask):
     home_tolerance = {"planar": .027, "alignment": .985}
     base_jitter = AISLE_JITTER
     robot_pose = AISLE_POSE
-    grasp_names = None  # Each environment selects its own target.
     assets_root = ASSET_ROOT
 
     @cached_property
@@ -179,7 +180,7 @@ class C_GetDatedProduct(BaseSupermarketTask):
     def room_file(self):
         return self.assets_root / "scene/supermarket/00004/c1.usda"
 
-    product_names = tuple(f"s{level}_{lane:02d}_{rank}" for level in range(len(HEIGHT_RANGES))
+    pickup_actors = product_names = tuple(f"s{level}_{lane:02d}_{rank}" for level in range(len(HEIGHT_RANGES))
                           for lane in range(COLUMNS_PER_LEVEL) for rank in ("front", "rear"))
 
     def resample_episode(self, rng, layout):
@@ -206,11 +207,13 @@ class C_GetDatedProduct(BaseSupermarketTask):
         names = tuple(episodes[0].products)
         poses, homes = self.shelf.product_poses(obs, names)
         exempt = torch.tensor([[name == ep.target for name in names] for ep in episodes], device=poses.device)
-        return (self.stock_at_home(poses, homes) | exempt).all(-1)
+        heights = poses.new_tensor([[ep.products[name].dimensions[2] for name in names] for ep in episodes])
+        return (self.stock_at_home(poses, homes, heights) | exempt).all(-1)
 
     @staticmethod
-    def stock_at_home(poses, homes):
-        return ShelfObservations.at_pose(poses, homes, planar=.012, vertical=.008, alignment=cos(radians(8) / 2))
+    def stock_at_home(poses, homes, heights):
+        return ShelfObservations.at_pose(poses, homes, planar=.012, vertical=height_tolerance(heights / 2, .008),
+                                         alignment=cos(radians(8) / 2))
 
 
     def front_returned(self, obs, episodes):
@@ -223,17 +226,25 @@ class C_GetDatedProduct(BaseSupermarketTask):
         slots = poses.new_tensor([distinct.index(name) for name in names], dtype=torch.long)
         pads = torch.stack([self.shelf.contacts(obs, name)[0] for name in distinct], dim=1)
         untouched = ~pads.flatten(2).any(-1)[rows, slots]
-        home = self.stock_at_home(poses[rows, slots], homes[rows, slots])
+        heights = poses.new_tensor([ep.products[name].dimensions[2] for ep, name in zip(episodes, names)])
+        home = self.stock_at_home(poses[rows, slots], homes[rows, slots], heights)
         required = torch.tensor([episode.front_obstruction is not None for episode in episodes], device=poses.device)
         return required, home & untouched, poses[rows, slots]
 
     def extraction_conditions(self, obs):
-        episodes, rows, targets, poses, _, _, grasped = self.shelf.layout_state(obs)
-        dimensions = [episode.products[episode.target].dimensions for episode in episodes]
-        clear = self.shelf.product_clears_front(poses[rows, targets], dimensions, margin=.01)
-        held = grasped[rows, targets]
+        episodes, poses, homes, boxes = self.shelf.target_state(obs)
+        clear = boxes[:, 0, 0] > SHELF_FRONT
+        held = hands_near_box(obs, boxes).any(1) & (boxes[:, 0, 2] > .10)
+        held &= clear | self.shelf.above_shelf(homes, boxes, .005)
         required, returned, front_poses = self.front_returned(obs, episodes)
         return held, clear, required, returned, front_poses
+
+    def pick_transition(self, obs):
+        _, _, homes, boxes = self.shelf.target_state(obs)
+        clear = (boxes[:, 0, 0] > SHELF_FRONT) & (boxes[:, 0, 2] > .10)
+        taken = clear & hands_near_box(obs, boxes).any(1)
+        lifted = self.shelf.above_shelf(homes, boxes, .010)
+        return ["carry" if extracted or up else "pick" for extracted, up in zip(taken, lifted)]
 
     def extraction_transition(self, obs):
         held, clear, required, returned, front_poses = self.extraction_conditions(obs)
@@ -253,7 +264,7 @@ class C_GetDatedProduct(BaseSupermarketTask):
                 milestone("setup", 0, "Awaiting the seeded shelf arrangement.",
                           transitions={"pick": self.shelf.start}),
                 milestone("pick", 0, "Grasp the requested product in its original cell.",
-                          transition=self.shelf.pick_transition, targets=("pick", "carry")),
+                          transition=self.pick_transition, targets=("pick", "carry")),
                 milestone("carry", 44, "Withdraw the whole product past the shelf front.",
                           transition=self.extraction_transition, targets=("pick", "carry", "restore", FINISH)),
                 milestone("restore", 64, "Return and release the front item in its original cell.",

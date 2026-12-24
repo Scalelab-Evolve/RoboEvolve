@@ -170,7 +170,8 @@ def place_scene(world, command):
         from .visuals import apply_visuals
         for name in command.visuals:
             world.actor_manager.get(name).require_present(envs)
-        apply_visuals(world.scene.stage, world.scene.env_prim_paths, envs, command.visuals)
+        apply_visuals(world.scene.stage, world.scene.env_prim_paths, envs, command.visuals,
+                      resources=world.layout_manager)
     # Writes occur only once the entire resolved batch has passed execution validation.
     for name, pose in actor_poses.items():
         actor = world.actor_manager.get(name)

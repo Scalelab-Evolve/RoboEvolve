@@ -32,8 +32,16 @@ class IsaacCameraSensor(CameraSensor):
         frame.ready.wait()
 
         paths = self.camera_paths
-        objects = tuple(max((name for name in frame.layout.transform_ids
-                             if path.startswith(name + '/')), key=len, default=None) for path in paths)
+        transforms = set(frame.layout.transform_ids)
+
+        def nearest_parent(path):
+            while '/' in path:
+                path = path.rsplit('/', 1)[0]
+                if path in transforms:
+                    return path
+            return None
+
+        objects = tuple(nearest_parent(path) for path in paths)
         offsets = {}
         if authored and any(objects):
             # The native camera view and the physics frame can describe different

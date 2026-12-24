@@ -25,6 +25,7 @@ from roboevolve.utils.pose import Pose
 _LAB_RUNTIME = task_runtime_world("lab.A_pick_designated_tube")
 LAB_PHYSICS_DT = _LAB_RUNTIME["sim"]["dt"]
 LAB_DECIMATION = _LAB_RUNTIME["decimation"]
+LAB_CONTROL_DT = LAB_PHYSICS_DT * LAB_DECIMATION
 
 LAB_ROOM = Path("scene/laboratory/laboratory.usda")
 LAB_DESK = "desk/3FO4AYGVYYEB"
@@ -81,11 +82,11 @@ def sample_instrument(rng, *, cycler):
 
 def stationary_colliders(prim, stage):
     """Keep the original geometry while removing a fixed prop's rigid-body state."""
-    from pxr import Usd, UsdPhysics
+    from pxr import UsdPhysics
+    from roboevolve.utils.usd_structure import schema_prims
 
-    for body in Usd.PrimRange(prim):
-        if body.HasAPI(UsdPhysics.RigidBodyAPI):
-            body.RemoveAPI(UsdPhysics.RigidBodyAPI)
+    for body in schema_prims(prim, UsdPhysics.RigidBodyAPI):
+        body.RemoveAPI(UsdPhysics.RigidBodyAPI)
 
 
 def row_at(values, index):
@@ -94,8 +95,8 @@ def row_at(values, index):
 
 class SettlingWindow:
     def __init__(self, cfg, seconds=0.5):
-        self.cfg = cfg
-        self.steps = ceil(seconds / cfg.physics_dt)
+        self.seconds = seconds
+        self.steps = ceil(seconds / getattr(cfg, "control_dt", LAB_CONTROL_DT))
         self.samples = {}
 
     def clear(self, env_ids):
@@ -103,7 +104,9 @@ class SettlingWindow:
             self.samples.pop(env_id, None)
 
     def observe(self, observation, valid):
-        step = observation.metadata["physics_step"]
+        revision = observation.metadata.get("revision")
+        period = observation.metadata.get("control_dt")
+        steps = ceil(self.seconds / period) if period else self.steps
         episodes = observation.metadata["episode_ids"]
         ready = []
         for env_id, matches in zip(observation.env_ids, valid.tolist(), strict=True):
@@ -112,28 +115,30 @@ class SettlingWindow:
                 ready.append(False)
                 continue
             episode = episodes[env_id]
-            prior_episode, previous_step, start = self.samples.get(env_id, (episode, step, step))
-            if prior_episode != episode or not 0 <= step - previous_step <= self.cfg.decimation:
-                start = step
-            self.samples[env_id] = (episode, step, start)
-            ready.append(step - start >= self.steps)
+            prior_episode, previous, intervals = self.samples.get(env_id, (None, None, 0))
+            if prior_episode != episode:
+                intervals = 0
+            elif revision is None or revision != previous:
+                intervals += 1
+            self.samples[env_id] = (episode, revision, intervals)
+            ready.append(intervals >= steps)
         return ready
 
 
-def ur5e_pad_paths(assets_root, robot="robot"):
+def ur5e_pad_paths(resources, robot="robot"):
     """Return the two collision shapes on each UR5e gripper pad."""
-    from pxr import Usd, UsdPhysics
+    from pxr import UsdPhysics
+    from roboevolve.utils.usd_structure import schema_prims
 
     resource = "autobio-ur5e-2f85"
-    asset = Path(assets_root) / "embodiments" / resource / f"{resource}.usdc"
-    stage = Usd.Stage.Open(str(asset))
+    asset = resources.assets_root / "embodiments" / resource / f"{resource}.usdc"
+    stage = resources.source_stage(asset)
     root = stage.GetDefaultPrim().GetPath()
     pads = {"left": [], "right": []}
-    for prim in stage.Traverse():
-        if prim.HasAPI(UsdPhysics.CollisionAPI):
-            for side, paths in pads.items():
-                if any(f"2f85{side}_pad{i}_" in prim.GetName() for i in (1, 2)):
-                    paths.append(f"{robot}/{prim.GetPath().MakeRelativePath(root)}")
+    for prim in schema_prims(stage.GetPseudoRoot(), UsdPhysics.CollisionAPI):
+        for side, paths in pads.items():
+            if any(f"2f85{side}_pad{i}_" in prim.GetName() for i in (1, 2)):
+                paths.append(f"{robot}/{prim.GetPath().MakeRelativePath(root)}")
     if any(len(paths) != 2 for paths in pads.values()):
         raise ValueError(f"Expected two 2F85 collision shapes per pad: {pads}")
     return {side: tuple(sorted(paths)) for side, paths in pads.items()}
@@ -272,7 +277,6 @@ class ThreadMotion:
     peak: float = 0.0
     seated: bool = False
     best: float = 0.0
-    touched: bool = False
 
 
 def thread_offset(origin, rotation, nut_height):
@@ -395,7 +399,7 @@ class OpenTubeState:
         offset = self.position(body) - self.slots[slot]
         return bool(
             np.linalg.norm(offset[:2]) < 0.0035
-            and abs(offset[2]) < 0.004
+            and abs(offset[2]) <= TUBE_SEAT_Z_TOLERANCE
             and self.orientation(body)[2, 2] > 0.995
             and self.stable(body)
         )
@@ -633,6 +637,8 @@ def _yaw_quat(degrees):
 # Native sealed tube dimensions, including the cap's contact envelope (metres).
 CAP_TOP = {15: 0.12260, 50: 0.11965}
 CAP_RADIUS = {15: 0.012, 50: 0.01775}
+# 10% of the largest centre-to-bottom span, rounded up to the next millimetre.
+TUBE_SEAT_Z_TOLERANCE = 0.007
 INK = "#10172a"
 
 

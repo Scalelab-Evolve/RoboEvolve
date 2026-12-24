@@ -16,8 +16,8 @@ from roboevolve.scene.actor.actors.cloth import ClothActor
 from roboevolve.scene.actor.actors.fluid import FluidActor
 from roboevolve.scene.actor.actors.base_actor import BaseActor, BaseActorCfg
 from roboevolve.scene.actor.actors.prim import PrimActor
-from roboevolve.scene.actor.actors.rigid_body import RigidBody, RigidBodyCfg
-from roboevolve.scene.actor.actors.articulation import ArticulationActor, ArticulationCfg
+from roboevolve.scene.actor.actors.rigid_body import RigidBody
+from roboevolve.scene.actor.actors.articulation import ArticulationActor
 
 
 def _actor_class(kind, cfg=None):
@@ -69,6 +69,7 @@ class ActorManager:
     def register_observation(self):
         self._observations = PathRouter()
         self._observations.register("<name>/exists", self._read_exists)
+        self._observations.register("<name>/bbox", lambda name, env_ids: self.get(name).get_bbox(env_ids))
         self._observations.register("<name>/pose", self._read_pose, frame="env")
         self._observations.register("<name>/pose/<frame>", self._read_pose)
         self._observations.register("<name>/surface_pose", lambda name, env_ids:
@@ -193,7 +194,9 @@ class ActorManager:
         particles = tuple(f'{name}/{field}/env' for name, actor in self._actors.items()
                           if isinstance(actor, ClothActor) or (isinstance(actor, FluidActor) and actor.has_particles)
                           for field in ('particles', 'particle_velocities'))
-        return basic + articulated + surfaces + particles
+        bounds = tuple(f"{name}/bbox" for name, actor in self._actors.items()
+                       if isinstance(actor, (RigidBody, ArticulationActor)))
+        return basic + articulated + surfaces + particles + bounds
 
     def descriptions(self) -> dict[str, Any]:
         return {name: actor.describe() for name, actor in self._actors.items()
@@ -381,8 +384,8 @@ class ActorManager:
             if prim.IsValid():
                 return prim
         suffix = "/" + str(link_name).strip().lstrip("/")
-        from pxr import Usd
-        for prim in Usd.PrimRange(root):
+        from roboevolve.utils.usd_structure import schema_prims
+        for prim in schema_prims(root, suffix.rsplit("/", 1)[-1]):
             if str(prim.GetPath()).endswith(suffix):
                 return prim
         raise RuntimeError(f"Robot link {link_name!r} was not found below {root.GetPath()}")
@@ -433,7 +436,8 @@ class ActorManager:
 
     def _attach_actor(self, interaction: Any, actor: BaseActor, env_ids: Any) -> bool:
         from isaaclab.sim.utils.stage import get_current_stage
-        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+        from pxr import Gf, Sdf, UsdGeom, UsdPhysics
+        from roboevolve.utils.usd_structure import schema_prims
 
         robot = self.world.robot_manager.get(str(interaction.parent))
         ids = tuple(range(actor.num_envs)) if env_ids is None else tuple(int(value) for value in env_ids)
@@ -447,8 +451,7 @@ class ActorManager:
             actor_prim = actor_root
             if not actor_prim.HasAPI(UsdPhysics.RigidBodyAPI):
                 actor_prim = next(
-                    (prim for prim in Usd.PrimRange(actor_root)
-                     if prim.HasAPI(UsdPhysics.RigidBodyAPI)),
+                    schema_prims(actor_root, UsdPhysics.RigidBodyAPI),
                     actor_root,
                 )
             link_prim = self._robot_link_prim(robot, env_id, str(interaction.parent_link), stage)

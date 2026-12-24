@@ -8,7 +8,9 @@ from threading import Lock
 import mujoco as mj
 import numpy as np
 from PIL import Image
-from pxr import Ar, Gf, Usd, UsdGeom, UsdLux, UsdShade
+from pxr import Ar, Gf, UsdGeom, UsdLux, UsdShade
+
+from roboevolve.utils.usd_structure import schema_prims
 from scipy.spatial.transform import Rotation
 
 
@@ -91,9 +93,7 @@ def _material(prim, gprim):
     rgb = np.array(color[0] if color else (.5, .5, .5))
     texture = None
     if material:
-        for child in Usd.PrimRange(material.GetPrim()):
-            if not child.IsA(UsdShade.Shader):
-                continue
+        for child in schema_prims(material.GetPrim(), UsdShade.Shader):
             shader = UsdShade.Shader(child)
             for key in ('diffuseColor', 'diffuse_color_constant'):
                 inp = shader.GetInput(key)
@@ -175,12 +175,8 @@ class VisualScene:
         ids = set(layout.transform_ids)
         textures, materials = {}, {}
         parts = 0
-        tree = iter(Usd.PrimRange.Stage(stage, Usd.TraverseInstanceProxies()))
-        for prim in tree:
-            path = str(prim.GetPath())
-            if path in roots and path != env_root:
-                tree.PruneChildren()
-                continue
+        for prim in schema_prims(stage.GetPseudoRoot(), (UsdLux.LightAPI, UsdGeom.Gprim),
+                                 proxies=True, exclude=roots - {env_root}):
             if prim.HasAPI(UsdLux.LightAPI) and UsdGeom.Imageable(prim).ComputeVisibility() != 'invisible':
                 light = UsdLux.LightAPI(prim)
                 intensity = light.GetIntensityAttr().Get() * 2 ** light.GetExposureAttr().Get()

@@ -58,6 +58,7 @@ class CuroboPlannerTool(BaseTool):
             parameters={
                 "qpos": {"type": "array", "description": "Current full robot joint positions."},
                 "target_frame": {"type": "object", "description": "Env-space TCP Pose or group-to-TCP-pose mapping; quaternion is xyzw."},
+                "target_joints": {"description": "Joint goals [rows, group width], exclusive with target_frame."},
                 "groups": {"type": "array", "items": {"type": "string"}},
                 "dt": {"type": "number", "exclusiveMinimum": 0},
                 "env_ids": {"description": "Selected env tuple; all inputs and results are batched."},
@@ -84,6 +85,8 @@ class CuroboPlannerTool(BaseTool):
         qpos = args.get("qpos")
         if not isinstance(qpos, torch.Tensor) or qpos.ndim != 2 or qpos.shape[0] != len(envs):
             raise ValueError("Planner qpos requires an explicit batch Tensor [rows,joints]")
+        if args.get("target_joints") is not None:
+            return convert_result(self.run(observation, **args, envs=envs, batch=True))
         target = args.get("target_frame")
         if isinstance(target, Pose):
             target = target[:]
@@ -241,6 +244,7 @@ class CuroboPlannerTool(BaseTool):
         *,
         qpos: Any | None = None,
         target_frame: Any | None = None,
+        target_joints: torch.Tensor | None = None,
         targets: Any | None = None,
         groups: Sequence[str] | str | None = None,
         world: str = "world",
@@ -269,11 +273,14 @@ class CuroboPlannerTool(BaseTool):
             qpos = observation.get("qpos")
         if target_frame is None:
             target_frame = targets
-        if qpos is None or target_frame is None:
-            raise ValueError(f"{self.tool_name} requires qpos and target_frame")
+        if qpos is None or (target_frame is None) == (target_joints is None):
+            raise ValueError("Provide qpos and exactly one of target_frame and target_joints")
         tensor = _as_qpos(qpos)
         if not batch:
             raise ValueError("Planner tools always require batch inputs")
+        if collision_world is not None and getattr(self.planner_manager, "backend_options", {}).get(
+                "options", {}).get("disable_collision_world", False) and (metadata or {}).get("require_collision_world"):
+            raise ValueError("Planner configuration disables required static collision checks")
         selected_envs = envs
         if (not isinstance(selected_envs, tuple) or not selected_envs
                 or len(selected_envs) != tensor.shape[0]
@@ -290,9 +297,17 @@ class CuroboPlannerTool(BaseTool):
         for group in selected_groups:
             if group not in self._group_by_name:
                 raise ValueError(f"unknown control group {group!r}; expected {tuple(self._group_by_name)}")
-        if not isinstance(target_frame, Sequence) or len(target_frame) != len(selected_envs):
-            raise ValueError("batch target_frame must contain one target per qpos row")
-        target_maps = [self._targets(target, selected_groups, tensor) for target in target_frame]
+        if target_joints is not None:
+            if len(selected_groups) != 1 or ik_only or target_path is not None:
+                raise ValueError("Joint goals require one group and cannot be combined with IK or waypoints")
+            width = len(self._group_by_name[selected_groups[0]].joint_names)
+            if _as_qpos(target_joints).shape != (len(selected_envs), width):
+                raise ValueError("target_joints must match batch and control group width")
+            goals = target_joints.detach().cpu().tolist()
+        else:
+            if not isinstance(target_frame, Sequence) or len(target_frame) != len(selected_envs):
+                raise ValueError("batch target_frame must contain one target per qpos row")
+            target_maps = [self._targets(target, selected_groups, tensor) for target in target_frame]
         selected_qpos = tensor
         all_joint_names = tuple(qpos_joint_names or _robot_value(self.robot_cfg, "control_joint_names", _robot_value(self.robot_cfg, "joint_names", ())))
         if len(all_joint_names) != tensor.shape[1] or len(set(all_joint_names)) != len(all_joint_names):
@@ -374,7 +389,9 @@ class CuroboPlannerTool(BaseTool):
                 if ik_max_joint_delta is None and scene is None:
                     scene = self._collision_world(observation, selected_envs, group, env_id)
                 requests.append(PlanRequest(
-                    group, row, self._backend_target(target_maps[index][group], group, observation, env_id),
+                    group, row, None if target_joints is not None else
+                    self._backend_target(target_maps[index][group], group, observation, env_id),
+                    target_joints=goals[index] if target_joints is not None else None,
                     qpos_joint_names=all_joint_names, dt=dt, max_attempts=max_attempts,
                     world=scene, metadata=row_metadata[index],
                 ))
