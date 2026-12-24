@@ -1,0 +1,50 @@
+defaults:
+  - defaults/lambdasim.yml
+  - _self_
+
+task: tabletop.fold_cloth
+seed: 2026120200
+
+sim:
+  solver_cfg:
+    substep_count: 10
+
+capture:
+  physics_dt: 0.016666666666666666  # 60 Hz
+  decimation: 1
+
+task_options:
+  garment_category: [122_T-shirt, 123_dress_shirt, 124_sweater]
+  cloth_solver: verafiber_xpbd
+  model_id: null
+  randomize: true
+  robot_pose: [0, -0.65, 0, 0, 0, 0.7071067811865476, 0.7071067811865476]
+  check_table_collision: true
+  solver_options:
+    substep_count: 1
+
+render:
+  carb_settings:
+    /rtx-transient/resourcemanager/enableTextureStreaming: false
+
+sensor:
+  camera:
+    third_view:
+      eye: [0.48, 0.36, 1.79]
+      target: [0.005, -0.08, 0.77]
+
+data:
+  datasets:
+    frames:
+      keys:
+        - robot/robot/qpos
+        - robot/robot/target_qpos
+        - robot/robot/link/fl_link6/pose
+        - robot/robot/link/fr_link6/pose
+        - actor/*/pose
+        - actor/*/qpos
+        - sensor/*/rgb
+        - sensor/*/intrinsic_matrices
+        - sensor/*/pos_w
+        - sensor/*/quat_w_world
+        - actor/shirt/particles/env

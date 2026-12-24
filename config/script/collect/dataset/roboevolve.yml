@@ -1,0 +1,20 @@
+defaults:
+  - hdf5.yml
+  - _self_
+
+datasets:
+  frames:
+    keys:
+      - robot/*
+      - actor/*
+      - sensor/*/rgb
+      - sensor/*/intrinsic_matrices
+      - sensor/*/pos_w
+      - sensor/*/quat_w_world
+      - robot/robot/qpos
+      - robot/robot/target_qpos
+      - robot/robot/link/fl_link6/pose
+      - robot/robot/link/fr_link6/pose
+    options:
+      video: false
+      video_workers: 1

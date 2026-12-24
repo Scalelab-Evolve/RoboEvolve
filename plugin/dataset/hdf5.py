@@ -9,6 +9,7 @@ from threading import Condition
 import numpy as np
 import torch
 
+from plugin.dataset.aloha_validation import validate_episode, validate_fields
 from plugin.dataset.common.base import BaseDataset
 from roboevolve.observation.utils.storage import validate_storage_data, storage_metadata
 
@@ -97,6 +98,14 @@ class _Episode:
                     destination = f"video/episode{self.record['id']}.mp4"
                     self.partial.rename(self.owner.path / destination)
                     self.record["video"] = destination
+            if complete and self.owner.options["training_robot"]:
+                try:
+                    validate_episode(self.file, self.owner.options["training_robot"], self.record["frames"])
+                except (KeyError, ValueError) as error:
+                    identity = tuple(self.record[k] for k in ("world_id", "env_id", "episode_id"))
+                    self.owner.training_errors[identity] = str(error)
+                    self.record.update(success=False, outcome="invalid", training_error=str(error))
+                    complete = False
             self.record["complete"] = complete
             self.file.attrs.update(**self.attributes())
         finally:
@@ -107,7 +116,7 @@ class Hdf5Dataset(BaseDataset):
     DEFAULT_OPTIONS = {"compression": "lzf", "level": 4, "shuffle": True,
         "directory": ".", "buffer_frames": 16, "buffer_mb": 64,
         "video": True, "video_fps": None, "video_columns": 2, "video_crf": 20, "video_workers": 4,
-        "video_order": []}
+        "video_order": [], "training_robot": None}
 
     def __init__(self, path, *, mode="w", **options):
         import h5py
@@ -131,6 +140,7 @@ class Hdf5Dataset(BaseDataset):
         self._condition, self._closed, self._failure = Condition(), False, None
         self._next_frame, self._buffer_bytes, self._buffer_count = 0, 0, 0
         self._episodes, self._active, self._buffer = [], {}, {}
+        self.training_errors = {}
         self.schema, self.views, self.canvas, self.rate = {}, {}, None, None
         self._legacy, self._pool, self._read_index = None, None, None
         if mode == "r":
@@ -192,7 +202,7 @@ class Hdf5Dataset(BaseDataset):
                 raise ValueError("Episode outcomes require unique identities and boolean success")
             for episode in self._episodes:
                 label = labels.get(tuple(episode.record[key] for key in keys))
-                if label is None:
+                if label is None or "training_error" in episode.record:
                     continue  # Earlier/reset episodes remain explicitly unknown.
                 episode.record.update({key: label[key] for key in
                     ("success", "outcome", "error", "session_state", "checks", "interruption_reason", "failure") if key in label})
@@ -249,6 +259,8 @@ class Hdf5Dataset(BaseDataset):
         if self.schema and schema != self.schema:
             raise ValueError("HDF5 observation schema changed within a collection")
         if not self.schema:
+            if self.options["training_robot"]:
+                validate_fields(arrays, self.options["training_robot"], len(rows))
             cameras = sorted(key for key in schema if key.startswith("sensor/") and key.endswith("/rgb"))
             order = {key: i for i, key in enumerate(self.options["video_order"])}
             cameras.sort(key=lambda key: (order.get(key, len(order)), key))
@@ -308,6 +320,15 @@ class Hdf5Dataset(BaseDataset):
                         episode = _Episode(self, identity, len(self._episodes))
                         self._episodes.append(episode)
                         self._active[identity[:2]] = episode
+                    row = metadata['rows'][row_index]
+                    if row.get('instruction') and 'description' not in episode.record:
+                        import h5py
+                        primary = row['instruction']
+                        choices = row.get('instructions', [primary])
+                        if not choices or choices[0] != primary:
+                            raise ValueError('The primary instruction must be first in the episode descriptions')
+                        episode.file.create_dataset('instructions', data=choices, dtype=h5py.string_dtype('utf-8'))
+                        episode.file.attrs['description'] = episode.record['description'] = primary
                     world = worlds.get(identity[0], {})
                     self._buffer.setdefault(episode, []).append({"frame_index": frame_index,
                         "row_index": row_index, "simulation_time": world.get("simulation_time", float("nan")),

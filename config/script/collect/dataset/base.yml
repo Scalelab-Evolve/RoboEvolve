@@ -1,0 +1,4 @@
+defaults:
+  - ../data.yml
+  - ../../../plugin/dataset/base.yml
+  - _self_

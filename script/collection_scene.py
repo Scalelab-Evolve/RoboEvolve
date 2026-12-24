@@ -10,9 +10,7 @@ def configure_collection_scene(task, world_cfg, *, sensor_config=None, backgroun
         from roboevolve.scene.background import read_background_config
         world_cfg.background = read_background_config(background_config)
     camera_options = deepcopy((sensor_config or {}).get("camera") or {})
-    background = world_cfg.background if background_config is not None else {}
-    use_3dgs = bool((background.get("3dgs") or {}).get("enabled", False))
-    unknown = set(camera_options) - {"width", "height", "mix_3dgs", "third_view"}
+    unknown = set(camera_options) - {"width", "height", "vertical_fov", "mix_3dgs", "third_view"}
     if unknown:
         raise ValueError(f"Unknown sensor.camera options: {sorted(unknown)}")
     for name in ("width", "height"):
@@ -32,6 +30,10 @@ def configure_collection_scene(task, world_cfg, *, sensor_config=None, backgroun
     if (any(len(v) != 3 or not all(math.isfinite(x) for x in v) for v in (eye, target))
             or tuple(eye[:2]) == tuple(target[:2]) or not 1 < fov < 179):
         raise ValueError("third_view requires finite distinct eye/target XY and vertical_fov in (1,179)")
+    if "vertical_fov" in camera_options:
+        task.cfg.robot["camera_settings"] = {
+            key: camera_options[key] for key in ("width", "height", "vertical_fov")
+        }
     builder = task.env_builder
     architecture = task.declare_architecture
 
@@ -39,6 +41,12 @@ def configure_collection_scene(task, world_cfg, *, sensor_config=None, backgroun
         architecture()
         background = world_cfg.background or {}
         use_3dgs = bool((background.get('3dgs') or {}).get('enabled', False))
+        if hasattr(builder, "configure_collection_cameras"):
+            builder.configure_collection_cameras(
+                task=task, camera_options=camera_options, third_view=third_view,
+                eye=eye, target=target, fov=fov, use_3dgs=use_3dgs,
+            )
+            return
         from isaaclab.sensors import CameraCfg
         if (third_view.get("enabled", False) and getattr(task, "allow_third_view", True)
                 and any(isinstance(s.native_cfg, CameraCfg) for s in builder.sensor_cfgs)):

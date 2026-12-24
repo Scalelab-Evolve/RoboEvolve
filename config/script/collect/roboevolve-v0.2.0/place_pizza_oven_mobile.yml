@@ -1,0 +1,15 @@
+defaults:
+  - defaults/rigid.yml
+  - _self_
+
+task: mobile.place_pizza_oven_mobile
+seed: 3114236665
+
+task_options:
+  robot_name: aloha-agilex-mobile
+
+sensor:
+  camera:
+    third_view:
+      eye: [-0.26, -1.4, 1.78]
+      target: [0.54, -0.38, 0.69]

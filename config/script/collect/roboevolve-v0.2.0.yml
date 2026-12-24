@@ -1,0 +1,80 @@
+defaults:
+  - default.yml
+  - dataset@data: roboevolve
+  - ../../world/render@render: rtx
+  - ../../world/sensor@sensor.camera: aloha_capture
+  - _self_
+
+task: tabletop.turn_switch
+tasks:
+  - tabletop.turn_switch
+  - tabletop.open_laptop
+  - tabletop.open_microwave
+  - tabletop.put_object_cabinet
+  - mobile.put_bottles_dustbin_mobile
+  - mobile.place_pizza_oven_mobile
+  - autobio.screw_loose
+  - autobio.transfer_tube
+  - tabletop.pour_drink
+  - tabletop.fold_cloth
+num_envs: 1
+task_config: default
+random_task_assets: true
+record_through_completion: true
+
+data:
+  every_n_steps: 6  # 10 Hz at the default 60 Hz control rate.
+
+physics: newton_mjwarp
+capture:
+  physics_dt: 0.004166666666666667  # 240 Hz
+  decimation: 4
+  render_on_step: false
+  approach_y: null
+
+placement:
+  approach_distance: 0.0
+  clearance: 0.05
+  fit_desk: false
+  front_extent: 0.32
+
+task_options:
+  robot_name: aloha-agilex
+  gripper_steps: 100
+  include_sensors: true
+  spawn_cameras: true
+
+background:
+  mode: 3dgs
+  # Match the lighting used for the expert demonstrations.
+  settings:
+    hdr:
+      enabled: true
+      asset: warm_restaurant_2k.hdr
+      intensity: 650.0
+      exposure: 0.0
+      pose: [0, 0, 0, 0, 0, 0, 1]
+    lights:
+      - name: key
+        type: rect
+        pose: [-1.2, -0.8, 2.8, 0, 0, 0, 1]
+        intensity: 450.0
+        color_temperature: 6500.0
+        width: 1.5
+        height: 1.5
+        normalize: true
+      - name: fill
+        type: distant
+        pose: [0, 0, 0, 0.2588190451, 0, 0, 0.9659258263]
+        intensity: 150.0
+        angle: 5.0
+
+render:
+  backend: isaac_rtx
+  keep_render_products_enabled: false
+  antialiasing_mode: DLAA
+  carb_settings:
+    /rtx/rendermode: RealTimePathTracing
+
+sensor_manager:
+  relax_camera_rotation: true
