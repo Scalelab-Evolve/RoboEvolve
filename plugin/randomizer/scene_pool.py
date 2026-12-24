@@ -4,7 +4,7 @@ from pathlib import Path
 import random
 
 from roboevolve.scene.background.background_manager import scene_background
-from .scene_catalog import DEFAULT_TASK_CONFIG, load_scene_catalog
+from .scene_catalog import DEFAULT_TASK_CONFIG, load_scene_catalog, task_scene
 
 
 # desk/0 rear y=-0.40 minus the ALOHA layout front y=-0.45: 5 cm.
@@ -27,7 +27,9 @@ def _select_scene(task_name, *, resources, seed, task_options=None, pool_path=DE
     if task_name not in pool["tasks"]:
         raise ValueError(f"No reviewed scene pool for task {task_name!r}")
     profile = pool["tasks"][task_name]
-    available = {name: match["desks"] for name, match in profile["scenes"].items()}
+    excluded_desks = profile.get("excluded_desks", ())
+    available = {name: [desk for desk in match["desks"] if desk not in excluded_desks]
+                 for name, match in profile["scenes"].items()}
     if not available:
         raise ValueError(f"Task {task_name!r} has no predefined scenes; provide an explicit background")
     if scene_id is not None and scene_id not in available:
@@ -59,7 +61,7 @@ def _select_scene(task_name, *, resources, seed, task_options=None, pool_path=DE
                              "complete asset metadata.surface or provide an explicit table")
     if scene_id is None:
         scene_id = RandomBackground(tuple(available)).resolve(seed=seed)
-    scene = pool["scenes"][scene_id]
+    scene = task_scene(pool, task_name, scene_id)
     mobile = scene.get("mobile") if profile.get("category") == "mobile" else None
     if mobile:
         options.setdefault("chassis_goal", list(mobile["chassis_goal"]))
@@ -110,6 +112,9 @@ def _select_scene(task_name, *, resources, seed, task_options=None, pool_path=DE
         background["3dgs"].pop("asset", None)
     hdr = background.get("hdr")
     if hdr and hdr.get("asset") and hdr.get("enabled", True):
+        if "default_hdr" in profile and scene.get("light") is None:
+            default = assets / profile["default_hdr"]
+            hdr["asset"] = str(default.parent / (scene.get("hdr") or {}).get("asset", default.name))
         try:
             hdr["asset"] = str(resources.load_background("hdr", hdr["asset"]).path)
         except FileNotFoundError:

@@ -69,6 +69,7 @@ class NavigateByDisplacement(BaseTool):
                         'frame': "'robot' (default, starting yaw) or 'world' (env axes)",
                         'robot': 'robot name; default robot',
                         'preserve_heading': 'optional holonomic path heading preservation',
+                        'turn_in_place': 'rotate at the measured position with zero commanded translation',
                         'timeout': 'navigation timeout in seconds',
                         'motion_limits': 'same limits as move_to_pose',
                         'options': 'same planner options as move_to_pose'}))
@@ -76,7 +77,7 @@ class NavigateByDisplacement(BaseTool):
 
     def __call__(self, observation, args):
         unknown = args.keys() - {'env_ids', 'robot', 'x', 'y', 'yaw', 'frame',
-                                 'preserve_heading', 'timeout', 'motion_limits', 'options'}
+                                 'preserve_heading', 'turn_in_place', 'timeout', 'motion_limits', 'options'}
         if unknown:
             raise TypeError(f'Unexpected displacement arguments: {sorted(unknown)}')
         envs = selected_env_ids(args)
@@ -124,7 +125,9 @@ class NavigateByDisplacement(BaseTool):
 class Navigate(BaseTool):
     def __init__(self, manager):
         super().__init__(ToolSpec('navigation.move_to_pose',category='skill',
-                                 positional_parameters=('target_pose',)))
+                                 positional_parameters=('target_pose',),
+                                 parameters={'turn_in_place': 'rotate without translating; target XY must match the start',
+                                             'max_turn_drift': 'clearance reserved and enforced during a pivot, in meters'}))
         self.manager = manager
 
     def __call__(self,observation,args):
@@ -135,7 +138,7 @@ class Navigate(BaseTool):
         if mobile is None:
             raise ValueError('navigation requires a mobile robot')
         pose_key,velocity_key = f'robot/{robot}/chassis/pose',f'robot/{robot}/chassis/velocity'
-        start = observation.read(pose_key,env_ids=envs)
+        start = observation.read(pose_key,env_ids=envs).clone()
         target = args['target_pose']
         if not isinstance(target,torch.Tensor) or target.shape != start.shape:
             raise ValueError('navigation target_pose requires Tensor [selected_env,7]')
@@ -146,9 +149,20 @@ class Navigate(BaseTool):
             raise ValueError('navigation timeout must be positive')
         check_motion_limits(start, limits)
         check_motion_limits(target, limits)
+        turn_in_place = args.get('turn_in_place', False)
+        cfg = mobile['control']
+        options = {**mobile['navigation'], **args.get('options', {})}
+        if turn_in_place:
+            if not torch.allclose(start[:, :2], target[:, :2], atol=1e-5, rtol=0):
+                raise ValueError('turn_in_place requires the starting XY as its target')
+            # Reserve the full drift disk in the collision map before starting the turn.
+            bound = args.get('max_turn_drift')
+            max_drift = cfg['position_tolerance'] if bound is None else float(bound)
+            if not math.isfinite(max_drift) or max_drift <= 0:
+                raise ValueError('max_turn_drift must be finite and positive')
+            options['margin'] = options.get('margin', .05) + max_drift
         result = self.manager.invoke('planner.plan',dict(groups=('chassis',),start_pose=start,target_pose=target,
-            holonomic=mobile['control'].get('holonomic',False),
-            options={**mobile['navigation'], **args.get('options', {})},env_ids=envs),observation)
+            holonomic=cfg.get('holonomic',False), options=options,env_ids=envs),observation)
         failures = tuple(item for item in result.results if isinstance(item,PlanningFailure))
         if failures:
             return failures[0]
@@ -163,7 +177,6 @@ class Navigate(BaseTool):
             check_motion_limits(path, limits)
         waypoint = [0]*len(envs)
         settled = torch.zeros(len(envs),dtype=torch.int64,device=start.device)
-        cfg = mobile['control']
         dt = float(observation.metadata['control_dt'])
         max_steps = math.ceil(timeout/dt)
         progress = start.clone()
@@ -172,6 +185,10 @@ class Navigate(BaseTool):
             pose = observation.read(pose_key,env_ids=envs)
             velocity = observation.read(velocity_key,env_ids=envs)
             commands = torch.stack([path[index] for path,index in zip(paths,waypoint)])
+            if turn_in_place:
+                if ((pose[:, :2] - start[:, :2]).norm(dim=-1) > max_drift).any():
+                    raise RuntimeError('chassis drift exceeded reserved clearance during in-place turn')
+                commands[:, :2] = pose[:, :2]
             check_motion_limits(pose, limits, commands)
             position_ok = torch.linalg.vector_norm(pose[:,:2]-commands[:,:2],dim=1)<=cfg['position_tolerance']
             angle_ok = wrap(yaw(pose)-yaw(commands)).abs()<=cfg['yaw_tolerance']
@@ -182,16 +199,16 @@ class Navigate(BaseTool):
                     waypoint[row]+=1
                     at_goal[row]=False
             settled = torch.where(at_goal,settled+1,0)
+            if observation.metadata.get('collision'):
+                timestamp = observation.read('background/collision/timestamp',env_ids=(envs[0],))
+                if result.results[0].collision_key != (observation.metadata['collision']['id'],int(timestamp[0])):
+                    raise RuntimeError('background collision changed during navigation; stop and request a new plan')
             if bool((settled>=max(3,math.ceil(.2/dt))).all()):
                 return True
             moved = (torch.linalg.vector_norm(pose[:,:2]-progress[:,:2],dim=1)>.01)|(wrap(yaw(pose)-yaw(progress)).abs()>.04)
             progress[moved],last_progress[moved] = pose[moved],tick
             if bool((((tick-last_progress)*dt>8.) & ~at_goal).any()):
                 raise RuntimeError('chassis stalled before navigation goal')
-            if observation.metadata.get('collision'):
-                timestamp = observation.read('background/collision/timestamp',env_ids=(envs[0],))
-                if result.results[0].collision_key != (observation.metadata['collision']['id'],int(timestamp[0])):
-                    raise RuntimeError('background collision changed during navigation; stop and request a new plan')
             observation = yield ActionCommand(observation.metadata['world_id'],envs,robot,
                 {'chassis':ControlGroup(commands.unsqueeze(0),action_type=ActionType.POSE)},metadata={'dt':dt})
         raise TimeoutError('chassis did not reach navigation goal within timeout')

@@ -1,0 +1,181 @@
+# Scene, desk and asset order determines the sampled layout for each seed.
+tasks:
+  open_laptop:
+    default_hdr: &default_hdr background/3DGS/lighting/default.hdr
+    excluded_desks: [3FO3V8W5TQF5]
+    required_surface_bounds:
+      - [-0.45, -0.32]
+      - [0.45, 0.35]
+    assets:
+      - option: model_id
+        kind: articulation
+        category: 015_laptop
+        ids: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    scenes:
+      "0168_840093":
+        desks: [3FO4KK63SLKQ, 3FO3VLXT1VFS]
+      "0185_840107":
+        desks: [3FO4KK63SLKQ, 3FO4JRCKVEVG]
+      "0501_840129":
+        desks: [3FO4AX4OSFI0, 3FO4AYGVYYEB]
+    room_types: [office, coworking_space, reading_room, library, classroom, living_room]
+
+  open_microwave:
+    default_hdr: *default_hdr
+    excluded_desks: [3FO3V8W5TQF5]
+    required_surface_bounds:
+      - [-0.45, -0.32]
+      - [0.45, 0.43]
+    assets:
+      - option: model_id
+        kind: articulation
+        category: 044_microwave
+        ids: [0, 1, 2, 3]
+    scenes:
+      "0164_840080":
+        desks: [3FO4AYGVYYEB, 3FO3X2X7HCA1]
+      "0180_840102":
+        desks: [3FO4G1WRYCM4, 3FO4AYGVYYEB]
+      "0532_840852":
+        desks: [3FO3X2X7HCA1, 3FO4L8KKM5FH]
+    room_types: [kitchen, dining_room, restaurant, cafe]
+
+  turn_switch:
+    default_hdr: *default_hdr
+    excluded_desks: [3FO3V8W5TQF5]
+    required_surface_bounds:
+      - [-0.45, -0.32]
+      - [0.45, 0.35]
+    assets:
+      - option: model_id
+        kind: articulation
+        category: 056_switch
+        ids: [0, 1, 2, 3, 4, 5, 6, 7]
+    scenes:
+      "0637_841444":
+        desks: [3FO4JRCKVEVG, 3FO3VLXT1VFS]
+      "0676_841500":
+        desks: [3FO4LU8V0W1T, 3FO4AX4OSFI0]
+      "0910_841638":
+        desks: [3FO3VLXT1VFS, 3FO4KK63SLKQ]
+    room_types: [living_room, dining_room, office, coworking_space, classroom]
+
+  put_object_cabinet:
+    default_hdr: *default_hdr
+    excluded_desks: [3FO3V8W5TQF5]
+    required_surface_bounds:
+      - [-0.45, -0.32]
+      - [0.45, 0.42]
+    assets:
+      - option: model_id
+        kind: articulation
+        category: 036_cabinet
+        ids: [0]
+    objects:
+      - {category: 048_stapler, id: 0}
+      - {category: 048_stapler, id: 1}
+      - {category: 048_stapler, id: 2}
+      - {category: 048_stapler, id: 3}
+      - {category: 048_stapler, id: 4}
+      - {category: 048_stapler, id: 5}
+      - {category: 048_stapler, id: 6}
+      - {category: 057_toycar, id: 0}
+      - {category: 057_toycar, id: 1}
+      - {category: 057_toycar, id: 2}
+      - {category: 057_toycar, id: 3}
+      - {category: 057_toycar, id: 4}
+      - {category: 057_toycar, id: 5}
+      - {category: 073_rubikscube, id: 0}
+      - {category: 073_rubikscube, id: 1}
+      - {category: 073_rubikscube, id: 2}
+      - {category: 112_tea-box, id: 0}
+      - {category: 112_tea-box, id: 1}
+      - {category: 112_tea-box, id: 2}
+      - {category: 112_tea-box, id: 3}
+      - {category: 112_tea-box, id: 4}
+      - {category: 112_tea-box, id: 5}
+      - {category: 113_coffee-box, id: 0}
+      - {category: 113_coffee-box, id: 1}
+      - {category: 113_coffee-box, id: 2}
+      - {category: 113_coffee-box, id: 3}
+      - {category: 113_coffee-box, id: 4}
+      - {category: 113_coffee-box, id: 5}
+      - {category: 113_coffee-box, id: 6}
+    scenes:
+      "0331_840475": &cabinet_desks
+        desks: [3FO4AYGVYYEB, 3FO4G1WRYCM4, 3FO4L8KKM5FH]
+      "0636_841443": *cabinet_desks
+      "0670_841489": *cabinet_desks
+      "0289_840757": *cabinet_desks
+      "0401_840132": *cabinet_desks
+    room_types: [office, living_room, kitchen, dining_room]
+    object_categories: [048_stapler, 057_toycar, 073_rubikscube, 112_tea-box, 113_coffee-box]
+    table_options:
+      random_pose:
+        y: 0.1
+        separate_y:
+          - [-0.32, -1.05]
+          - [0.32, -0.45]
+        separation_gap: 0.05
+
+  pour_drink:
+    default_hdr: *default_hdr
+    excluded_desks: [3FO3V8W5TQF5]
+    required_surface_bounds:
+      - [-0.45, -0.32]
+      - [0.45, 0.35]
+    assets:
+      - option: bottle_id
+        kind: rigid
+        category: 125_bottle-opened
+        ids: [0, 1, 2, 3]
+      - option: cup_id
+        kind: rigid
+        category: 126_cup-watertight
+        ids: [0, 1, 2, 3]
+    scenes:
+      "0490_840932":
+        desks: [3FO3SA03M9KT, 3FO4AYGVYYEB, 3FO4G1WRYCM4, 3FO4L8KKM5FH]
+      "0048_839893":
+        desks:
+          - 3FO3RS9ECS94
+          - 3FO3S9EN1M3D
+          - 3FO3SA03M9KT
+          - 3FO3VLXT1VFS
+          - 3FO405CHMM6G
+          - 3FO41RTWS6EJ
+          - 3FO4AX4OSFI0
+          - 3FO4AYGVYYEB
+          - 3FO4B3S0KKJR
+          - 3FO4G1WRYCM4
+          - 3FO4JRCKVEVG
+          - 3FO4KK63SLKQ
+          - 3FO4L8KKM5FH
+          - 3FO4LU8V0W1T
+      "0134_840039": &pour_desks
+        desks:
+          - 3FO3SA03M9KT
+          - 3FO3VLXT1VFS
+          - 3FO4B3S0KKJR
+          - 3FO4FYUXTU5E
+          - 3FO4L2KFNN19
+          - 3FO4LU8V0W1T
+          - 3FO4LWYGG0D8
+      "0609_841181": *pour_desks
+    room_types: [living_room, dining_room]
+
+  fold_cloth:
+    default_hdr: *default_hdr
+    excluded_desks: [3FO3V8W5TQF5]
+    required_surface_bounds:
+      - [-0.45, -0.36]
+      - [0.45, 0.35]
+    assets: []
+    scenes:
+      "0155_840067": &cloth_desks
+        desks: [3FO3SA03M9KT, 3FO4AYGVYYEB, 3FO4G1WRYCM4, 3FO4JRCKVEVG]
+      "0048_839893": *cloth_desks
+      "0921_841855": *cloth_desks
+      "0075_839936": *cloth_desks
+      "0182_840104": *cloth_desks
+    room_types: [living_room, bedroom]

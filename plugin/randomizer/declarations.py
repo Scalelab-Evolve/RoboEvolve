@@ -56,6 +56,53 @@ class RandomPose:
     # If the footprint touches this XY box, separate along +Y before checking.
     separate_y: Any = None
     separation_gap: float = 0.0
+    # Keep XY in the support frame and rest the object on this flat fixture.
+    riser: str | None = None
+
+    independent_sampling = False
+
+    def position_range(self, bounds, bboxes):
+        x, y = interval(self.x), interval(self.y)
+        return ((x[0], y[0]), (x[1], y[1]))
+
+
+@dataclass(frozen=True)
+class RandomClothPose:
+    """Per-env cloth placement in a precomposed table/robot plane.
+
+    The regular RandomPose declaration cannot express the model-specific center
+    correction and custom placement frame used by tabletop cloth tasks. Keeping
+    those inputs declarative lets persistent worlds resample the cloth without
+    rebuilding the solver or renderer.
+    """
+
+    x: Any
+    y: Any
+    yaw: Any
+    height: float
+    plane: Any
+    center_offsets: Any
+
+    def sample(self, num_envs, seed):
+        from roboevolve.utils.pose import math_utils
+
+        low, high = (torch.tensor(end, dtype=torch.float32) for end in
+                     zip(interval(self.x), interval(self.y), interval(self.yaw)))
+        gen = torch.Generator().manual_seed(1234 if seed is None else int(seed))
+        values = low + torch.rand((num_envs, 3), generator=gen, dtype=torch.float32) * (high - low)
+        zeros = torch.zeros_like(values[:, 2])
+        quaternion = math_utils.quat_from_euler_xyz(zeros, zeros, values[:, 2])
+        local = Pose(torch.cat((values[:, :2], torch.full_like(values[:, :1], float(self.height)), quaternion), dim=-1))
+        centers = torch.as_tensor(self.center_offsets, dtype=local.p.dtype, device=local.p.device).reshape(-1, 3)
+        if centers.shape[0] != num_envs:
+            raise ValueError("RandomClothPose requires one center offset per environment")
+        local.p -= torch.einsum("nij,nj->ni", local.R, centers)
+        plane = self.plane if isinstance(self.plane, Pose) else Pose(self.plane, device="cpu")
+        values = plane[:].to(local.p)
+        if values.shape[0] not in (1, num_envs):
+            raise ValueError("RandomClothPose plane requires one pose or one pose per environment")
+        return Pose.from_matrix(Pose(values.expand(num_envs, 7), device=local.p.device).to_transformation_matrix()
+                                @ local.to_transformation_matrix())
 
 
 @dataclass(frozen=True)
@@ -88,7 +135,7 @@ class SceneLayout:
         self.areas: list[tuple[str, Any, str | None]] = []
 
     def resolve(self, resources, *, num_envs, seed=None, supports=None, occupied=(), check_fixed=False,
-                resources_by_actor=None, background_collision=None, task_id=None, episode_ids=None):
+                resources_by_actor=None, background_collision=None, task_id=None, episode_ids=None, env_ids=None, retry_pair=None):
         from .slots import episode_ids_for_world, episode_rng
 
         if (task_id is None) != (episode_ids is None):
@@ -107,7 +154,7 @@ class SceneLayout:
         asset_rng.seed() if seed is None else asset_rng.manual_seed((int(seed) + 1) % (2**63))
         entries, poses, requests = {}, {}, {}
         sampled_groups = {}
-        scales_by_name = {}
+        scales_by_name = {geometry[0]: geometry[3] for geometry in occupied}
         for name, (batch, pose) in (supports or {}).items():
             entries[name], poses[name] = batch, pose
         for actor in self.actors:
@@ -169,17 +216,19 @@ class SceneLayout:
 
         exclusions = {actor.name: tuple(actor.options.get("collision_exclusions", ()))
                       for actor in self.actors}
+        risers = {pose.riser for pose in requests.values() if isinstance(pose, RandomPose) and pose.riser is not None}
         pending = dict(requests)
         while pending:
             def plane_key(name, request):
                 plane = ((request.on, request.collision_z_min, request.collision_z_max)
                          if isinstance(request, RandomPose) else (None, 0., None))
-                return (*plane, exclusions[name])
+                independent = isinstance(request, RandomPose) and request.independent_sampling
+                return (*plane, exclusions[name], name if independent else None)
             supports = tuple(dict.fromkeys(plane_key(name, request) for name, request in pending.items()))
             ready = [key for key in supports if key[0] is None or (key[0] in poses and key[0] not in pending)]
             if not ready:
                 raise ValueError(f"Missing or cyclic placement supports: {supports!r}")
-            for support, z_min, z_max, collision_exclusions in ready:
+            for support, z_min, z_max, collision_exclusions, independent_asset in ready:
                 if support is None:
                     plane = Pose(Pose.identity(device="cpu")[:].expand(num_envs, -1).clone())
                     bounds = ((-1e6, -1e6), (1e6, 1e6))
@@ -189,9 +238,11 @@ class SceneLayout:
                     if any(value is None for value in surfaces):
                         raise ValueError(f"Support {support!r} has no surface metadata.")
                     local = Pose([value["pose"] for value in surfaces], device="cpu")
+                    local.p = local.p * torch.as_tensor(scales_by_name.get(support, (1., 1., 1.)))
                     plane = Pose.from_matrix(poses[support].to_transformation_matrix() @ local.to_transformation_matrix())
                     bounds = [value["bounds"] for value in surfaces]
-                layout = Layout(plane_poses=plane, bounds=bounds, generator=rng, z_min=z_min, z_max=z_max,
+                layout_rng = torch.Generator() if independent_asset is not None else rng
+                layout = Layout(plane_poses=plane, bounds=bounds, generator=layout_rng, z_min=z_min, z_max=z_max,
                                 row_generators=pose_generators)
                 if background_collision is not None:
                     layout.set_background_collision(background_collision)
@@ -202,6 +253,7 @@ class SceneLayout:
                 for name, polygon, area_support in self.areas:
                     if area_support == support:
                         layout.add_prohibit_area(name, polygon)
+                riser_tops = {}
                 for geometry in occupied:
                     occupied_name, bbox, live_pose, scale = geometry[:4]
                     present_rows = geometry[4] if len(geometry) >= 5 else range(num_envs)
@@ -211,6 +263,8 @@ class SceneLayout:
                     corners = bbox[..., indices, torch.arange(3)] * torch.tensor(scale)
                     relative = torch.linalg.inv(plane.to_transformation_matrix()) @ live_pose.to_transformation_matrix()
                     transformed = torch.einsum("nij,nkj->nki", relative[:, :3, :3], corners) + relative[:, None, :3, 3]
+                    if occupied_name in risers and len(present_rows) == num_envs:
+                        riser_tops[occupied_name] = transformed[:, :, 2].amax(dim=1)
                     parts = (transform_parts(geometry[5], Pose.from_matrix(relative), scale)
                              if len(geometry) > 5 else (None,)*num_envs)
                     for env in present_rows:
@@ -218,7 +272,7 @@ class SceneLayout:
                             (float(transformed[env, :, 2].min()), float(transformed[env, :, 2].max())),
                             collision_parts=parts[env])
                 names = [name for name, request in pending.items()
-                         if plane_key(name, request) == (support, z_min, z_max, collision_exclusions)]
+                         if plane_key(name, request) == (support, z_min, z_max, collision_exclusions, independent_asset)]
                 for name in names:
                     request = pending[name]
                     bboxes = resources.get_bboxes(entry.resource for entry in entries[name])
@@ -227,15 +281,28 @@ class SceneLayout:
                     if isinstance(request, Pose):
                         layout.add_asset(name, bboxes, scale=scales_by_name[name], fixed_poses=request[:], collision_parts=parts)
                         continue
-                    x, y = interval(request.x), interval(request.y)
+                    z_offset = request.z_offset
+                    if request.riser is not None:
+                        if support is None or request.z is not None or request.riser not in riser_tops:
+                            raise ValueError(f"{name}: a riser needs a support plane and a fixture present in every selected env")
+                        z_offset = riser_tops[request.riser] + z_offset
                     layout.add_asset(name, bboxes, scale=scales_by_name[name], base_rotation=request.quaternion,
                                      yaw_range=request.yaw, clearance=request.clearance,
-                                     position_range=((x[0], y[0]), (x[1], y[1])),
+                                     position_range=request.position_range(bounds, bboxes),
                                      z_range=None if request.z is None else interval(request.z),
-                                     z_offset=request.z_offset, separate_y=request.separate_y,
+                                     z_offset=z_offset, separate_y=request.separate_y,
                                      separation_gap=request.separation_gap, collision_parts=parts)
-                result = layout.randomize()
-                poses.update(result.poses)
+                if independent_asset is None:
+                    poses.update(layout.randomize(retry_pair=retry_pair, world_env_ids=env_ids).poses)
+                else:
+                    # Preserve each world row's draws even when a neighbour retries or is absent.
+                    ids = range(num_envs) if env_ids is None else env_ids
+                    rows = []
+                    for row, env_id in enumerate(ids):
+                        row_seed = (rng.initial_seed() + int(env_id)) % (2**63)
+                        sample = layout.randomize((row,), seed=row_seed)
+                        rows.append(sample.poses[independent_asset][:])
+                    poses[independent_asset] = Pose(torch.cat(rows))
                 for name in names:
                     pending.pop(name)
                     bbox = resources.get_bboxes(entry.resource for entry in entries[name])

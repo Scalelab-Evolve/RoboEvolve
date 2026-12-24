@@ -52,7 +52,7 @@ class TaskSession(Session):
 
     @classmethod
     def create(cls, manager, instance_id, cfg, *, plugins, configure_task=None):
-        from roboevolve.scene.scene import materialize_world_cfg
+        from roboevolve.runtime import materialize_world_cfg
         from script.collect_data import prepare_session
         native = materialize_world_cfg(cfg)
         task, session = prepare_session(

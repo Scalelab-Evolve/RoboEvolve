@@ -4,6 +4,19 @@ import re
 
 from plugin.randomizer.scene_catalog import TASK_CATEGORIES
 
+ALOHA_TASKS = {
+    "open_laptop": "tabletop",
+    "open_microwave": "tabletop",
+    "turn_switch": "tabletop",
+    "put_object_cabinet": "tabletop",
+    "pour_drink": "tabletop",
+    "fold_cloth": "tabletop",
+    "autobio_screw_loose": "autobio",
+    "autobio_transfer_tube": "autobio",
+    "put_bottles_dustbin_mobile": "mobile",
+    "place_pizza_oven_mobile": "mobile",
+}
+
 _TASKS = {}
 _CATEGORIES = {}
 _TASK_PATH = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*")
@@ -28,7 +41,9 @@ def _task_class(name):
     supermarket = _SUPERMARKET_TASK.fullmatch(name) if isinstance(name, str) else None
     kitchen = _KITCHEN_TASK.fullmatch(name) if isinstance(name, str) else None
     laboratory = _LAB_TASK.fullmatch(name) if isinstance(name, str) else None
-    if supermarket:
+    if name in ALOHA_TASKS:
+        module = f"task.{ALOHA_TASKS[name]}.{name}"
+    elif supermarket:
         module = f"task.supermarket.{supermarket[1]}"
     elif kitchen:
         module = f"task.kitchen.{kitchen[1]}"

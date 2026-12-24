@@ -8,13 +8,13 @@ from typing import TYPE_CHECKING
 from .slots import EpisodeRandomizer, RandomSlots, RandomSlotSwap, episode_ids_for_world, episode_rng, jitter_xy, sample_valid
 
 if TYPE_CHECKING:
-    from .declarations import ActorDeclaration, RandomActor, RandomPose, SurfaceRelativePose, SceneLayout, actor_parameters
+    from .declarations import ActorDeclaration, RandomActor, RandomClothPose, RandomPose, SurfaceRelativePose, SceneLayout, actor_parameters
     from .layout import Layout, LayoutAsset, LayoutResult, PlacementError, ProhibitArea
 
 
 def __getattr__(name):
     # Catalog/config reads must not import the SDK-backed placement implementation.
-    if name in {"ActorDeclaration", "RandomActor", "RandomPose", "SurfaceRelativePose", "SceneLayout", "actor_parameters"}:
+    if name in {"ActorDeclaration", "RandomActor", "RandomClothPose", "RandomPose", "SurfaceRelativePose", "SceneLayout", "actor_parameters"}:
         module = ".declarations"
     elif name in {"Layout", "LayoutAsset", "LayoutResult", "PlacementError", "ProhibitArea"}:
         module = ".layout"
@@ -46,5 +46,5 @@ def register(manager):
     manager.load_modules(("interaction.actor", "interaction.layout"))
 
 
-__all__ = ["EpisodeRandomizer", "RandomSlots", "RandomSlotSwap", "episode_ids_for_world", "episode_rng", "jitter_xy", "sample_valid", "ArchitecturePlan", "SceneRecipe", "RandomActor", "RandomPose", "SurfaceRelativePose", "RandomBackground", "ActorDeclaration", "SceneLayout",
+__all__ = ["EpisodeRandomizer", "RandomSlots", "RandomSlotSwap", "episode_ids_for_world", "episode_rng", "jitter_xy", "sample_valid", "ArchitecturePlan", "SceneRecipe", "RandomActor", "RandomClothPose", "RandomPose", "SurfaceRelativePose", "RandomBackground", "ActorDeclaration", "SceneLayout",
            "Layout", "LayoutAsset", "LayoutResult", "PlacementError", "ProhibitArea", "actor_parameters"]

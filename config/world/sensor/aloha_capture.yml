@@ -1,0 +1,7 @@
+defaults: [aloha.yml, _self_]
+
+# The expert and policy share one head view and two wrist views.
+width: 320
+height: 240
+third_view:
+  enabled: false

@@ -155,7 +155,7 @@ class LayoutAsset:
     base_rotation: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
     yaw_range: tuple[float, float] = (0.0, 0.0)
     clearance: float = 0.0
-    z_offset: float = 0.0
+    z_offset: float | torch.Tensor = 0.0
     position_range: Any = None
     z_range: Any = None
     fixed_poses: torch.Tensor | None = None
@@ -196,9 +196,19 @@ class PlacementError(RuntimeError):
         self.asset_name = asset_name
         self.env_ids = env_ids
         self.attempts = attempts
+        # Only initialized native results are exposed, keyed by local Layout row.
+        self.accepted = {}
         super().__init__(
             f"Unable to place asset {asset_name!r} in envs {env_ids!r} after {attempts} attempts{detail}."
         )
+
+
+def pair_retry_draws(seed, env_id):
+    """Four more draws of the companion batch, then eight draws of the pair."""
+    import random
+    rng = random.Random(f'{seed}:{env_id}:paired placement')
+    for index in range(12):
+        yield index >= 4, rng.getrandbits(63)
 
 
 class Layout:
@@ -265,7 +275,7 @@ class Layout:
                   scale: Sequence[float] = (1.0, 1.0, 1.0),
                   base_rotation: Sequence[float] = (0.0, 0.0, 0.0, 1.0),
                   yaw_range: Sequence[float] = (0.0, 0.0),
-                  clearance: float = 0.0, z_offset: float = 0.0,
+                  clearance: float = 0.0, z_offset: float | torch.Tensor = 0.0,
                   position_range: Any = None, z_range: Any = None,
                   fixed_poses: torch.Tensor | None = None, separate_y: Any = None,
                   separation_gap: float = 0.0, collision_parts=None) -> LayoutAsset:
@@ -326,7 +336,7 @@ class Layout:
             self._background_boxes[env] = torch.stack((low[selected], high[selected]), 1)
 
     def randomize(self, env_ids: Any = None, *, max_attempts: int = 100,
-                  seed: int | None = None) -> LayoutResult:
+                  seed: int | None = None, retry_pair=None, world_env_ids=None) -> LayoutResult:
         selected = select_env_ids(env_ids, self.num_envs)
         if seed is not None:
             self._generator.manual_seed(int(seed))
@@ -334,15 +344,54 @@ class Layout:
             return LayoutResult(selected, MappingProxyType({}), MappingProxyType({}), MappingProxyType({}))
 
         occupied = {env_id: list(self._occupied.get(env_id, ())) for env_id in selected}
-        poses: dict[str, Pose] = {}
-        footprints: dict[str, tuple[torch.Tensor, ...]] = {}
-        attempts: dict[str, tuple[int, ...]] = {}
+        results = {}
+        previous = None
         for asset in self._assets.values():
-            data, hulls, counts = self._place_asset(asset, selected, occupied, max_attempts)
-            poses[asset.name] = Pose(data)
-            footprints[asset.name] = tuple(hulls)
-            attempts[asset.name] = tuple(counts)
-        return LayoutResult(selected, MappingProxyType(poses), MappingProxyType(footprints), MappingProxyType(attempts))
+            try:
+                data, hulls, counts = self._place_asset(asset, selected, occupied, max_attempts)
+            except PlacementError as error:
+                if previous is None or tuple(retry_pair or ()) != (previous.name, asset.name):
+                    raise
+                data, hulls, counts = self._recover_pair(previous, asset, results[previous.name],
+                    selected, occupied, max_attempts, error, world_env_ids)
+            results[asset.name] = (data, list(hulls), counts)
+            previous = asset
+        return LayoutResult(selected, MappingProxyType({n: Pose(v[0]) for n, v in results.items()}),
+            MappingProxyType({n: tuple(v[1]) for n, v in results.items()}),
+            MappingProxyType({n: tuple(v[2]) for n, v in results.items()}))
+
+    def _recover_pair(self, primary, companion, primary_result, selected, occupied,
+                      max_attempts, error, world_env_ids):
+        """Reuse original occupied tuples, including SAT parts and both clearances."""
+        accepted = dict(error.accepted)
+        original_rng = self._generator.get_state()
+        seed = self._generator.initial_seed()
+        try:
+            for row in error.env_ids:
+                env = world_env_ids[row] if world_env_ids is not None else row
+                for redraw_primary, retry_seed in pair_retry_draws(seed, env):
+                    self._generator.manual_seed(retry_seed)
+                    # The immediately preceding asset is the last native obstacle on this failed row.
+                    obstacles = {row: list(occupied[row][:-1] if redraw_primary else occupied[row])}
+                    try:
+                        if redraw_primary:
+                            partner = self._place_asset(primary, (row,), obstacles, max_attempts)
+                        pose, hull, count = self._place_asset(companion, (row,), obstacles, max_attempts)
+                    except PlacementError:
+                        continue
+                    if redraw_primary:
+                        i = selected.index(row)
+                        primary_result[0][i], primary_result[1][i], primary_result[2][i] = (
+                            partner[0][0], partner[1][0], partner[2][0])
+                    occupied[row] = obstacles[row]
+                    accepted[row] = pose[0], hull[0], count[0]
+                    break
+                else:
+                    raise error
+        finally:
+            self._generator.set_state(original_rng)
+        return (torch.stack([accepted[i][0] for i in selected]), [accepted[i][1] for i in selected],
+                [accepted[i][2] for i in selected])
 
     def random_pose(self, env_ids: Any = None, *, max_attempts: int = 100,
                     seed: int | None = None) -> LayoutResult:
@@ -361,6 +410,8 @@ class Layout:
         corners = self._bbox_corners(asset)
         local_base_q = torch.as_tensor(asset.base_rotation, device=self._device, dtype=self._dtype)
         ranges = self._bounds if asset.position_range is None else asset.position_range.to(self._bounds)
+        offsets = torch.as_tensor(asset.z_offset, device=self._device, dtype=self._dtype).expand(self.num_envs)
+
         def draw(*shape):
             if self._row_generators is None:
                 return torch.rand((len(pending), *shape), generator=self._generator,
@@ -393,7 +444,7 @@ class Layout:
             axes = plane_rotation.transpose(-1, -2)
             projected = torch.einsum("nij,nkj->nki", axes, rotated)
             normal_projection = projected[..., 2]
-            z = asset.z_offset - normal_projection.amin(dim=-1)
+            z = offsets[env_tensor] - normal_projection.amin(dim=-1)
             if asset.z_range is not None:
                 z_low, z_high = asset.z_range.to(z)
                 z = z_low + draw() * (z_high - z_low)
@@ -444,7 +495,10 @@ class Layout:
         if pending:
             failed = tuple(selected[index] for index in pending)
             detail = f" ({self._last_rejection})" if self._last_rejection else ""
-            raise PlacementError(asset.name, failed, max_attempts, detail=detail)
+            error = PlacementError(asset.name, failed, max_attempts, detail=detail)
+            error.accepted = {env: (accepted_pose[i].clone(), accepted_hulls[i], accepted_counts[i])
+                              for i, env in enumerate(selected) if accepted_counts[i]}
+            raise error
         return accepted_pose, tuple(accepted_hulls), accepted_counts
 
     def _valid_candidate(self, candidate: torch.Tensor, env_id: int,

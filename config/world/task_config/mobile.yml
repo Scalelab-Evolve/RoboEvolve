@@ -1,0 +1,59 @@
+# Each station supplies the driving calibration. Scene xy overrides the 3DGS origin in metres.
+tasks:
+  put_bottles_dustbin_mobile:
+    default_hdr: &default_hdr background/3DGS/lighting/default.hdr
+    reviewed_mobile_stations: true
+    excluded_desks: [3FO3V8W5TQF5]
+    required_surface_bounds:
+      - [-0.45, -0.32]
+      - [0.45, 0.35]
+    assets:
+      - option: first_id
+        kind: rigid
+        category: 001_bottle
+        ids: &bottle_ids [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22]
+      - option: second_id
+        kind: rigid
+        category: 001_bottle
+        ids: *bottle_ids
+    room_types: [library, coworking_space]
+    source_task: put_bottles_dustbin
+    scenes:
+      "0025_840019":
+        desks: [3FO4KK63SLKQ, 3FO4JRCKVEVG]
+        xy: [-3.007932031885814, 0.39730834841098245]
+      "0175_840149_mobile":
+        desks: [3FO3VLXT1VFS, 3FO4KK63SLKQ]
+      "0501_840129":
+        desks: [3FO4AYGVYYEB, 3FO4AX4OSFI0]
+        xy: [1.9832423314187104, -2.378]
+    station: "0175_840149_mobile"
+
+  place_pizza_oven_mobile:
+    default_hdr: *default_hdr
+    reviewed_mobile_stations: true
+    excluded_desks: [3FO3V8W5TQF5]
+    required_surface_bounds:
+      - [-0.45, -0.32]
+      - [0.45, 0.35]
+    assets:
+      - option: pizza_pan_id
+        kind: rigid
+        category: 127_pizza_pan
+        ids: [0, 1]
+      - option: oven_id
+        kind: articulation
+        category: 016_oven
+        ids: [1]
+    room_types: [kitchen, dining_room]
+    source_task: place_pizza_oven_mobile
+    scenes:
+      "0164_840080":
+        desks: [3FO4AYGVYYEB, 3FO3X2X7HCA1]
+        xy: [0.8883903529692825, 0.6258087616038364]
+      "0180_840102_mobile":
+        desks: [3FO4JRCKVEVG, 3FO4AYGVYYEB]
+      "0501_840129":
+        desks: [3FO4AX4OSFI0, 3FO4AYGVYYEB]
+        xy: [2.7832423314187107, -3.0780000000000003]
+    station: "0180_840102_mobile"

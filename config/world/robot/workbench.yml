@@ -1,0 +1,25 @@
+# Spawn poses in world coordinates, with xyz in metres and quaternion xyzw.
+default:
+  aloha-agilex: &desk_pose [0, -0.75, 0, 0, 0, 0.70710678, 0.70710678]
+  aloha-agilex-mobile: [0, -0.75, 0.015, 0, 0, 0.70710678, 0.70710678]
+
+laboratory:
+  aloha-agilex: [0, -0.75, 0, 0, 0, 0.7071067811865476, 0.7071067811865476]
+
+open_laptop:
+  aloha-agilex: [0, -0.75, 0.015, 0, 0, 0.7071067811865476, 0.7071067811865476]
+
+put_object_cabinet:
+  aloha-agilex: *desk_pose
+
+pour_drink:
+  aloha-agilex: &near_desk_pose [0, -0.65, 0, 0, 0, 0.7071067811865476, 0.7071067811865476]
+
+fold_cloth:
+  aloha-agilex: *near_desk_pose
+
+put_bottles_dustbin_mobile:
+  aloha-agilex-mobile: [-0.025, -1.58, 0, 0, 0, 0.79441462, 0.60737584]
+
+place_pizza_oven_mobile:
+  aloha-agilex-mobile: [0.3, -1.68, 0, 0, 0, 0.6427876096865393, 0.766044443118978]

@@ -102,7 +102,7 @@ def validate_catalog(value):
 
 
 def load_scene_catalog(path=DEFAULT_TASK_CONFIG):
-    """Combine the three task categories with the common background catalog.
+    """Combine task categories with the common background catalog.
 
     Task files contain reviewed scene IDs and desk IDs. Desk paths use the
     published objects/rigid/desk/<ID> convention; geometry comes from assets.
@@ -110,7 +110,10 @@ def load_scene_catalog(path=DEFAULT_TASK_CONFIG):
     """
     path = DEFAULT_TASK_CONFIG if str(path) == "default" else Path(path).expanduser().resolve()
     if path.is_dir():
-        documents = [(category, read_config(path / f"{category}.yml")) for category in TASK_CATEGORIES]
+        files = [path / f"{category}.yml" for category in TASK_CATEGORIES]
+        # Releases can ship a subset of the categories. Explicit catalogs remain complete.
+        documents = [(file.stem, read_config(file)) for file in files
+                     if path != DEFAULT_TASK_CONFIG or file.is_file()]
         background_path = path.parent / "background/3dgs.yml"
     else:
         document = read_config(path)
@@ -141,6 +144,21 @@ def load_scene_catalog(path=DEFAULT_TASK_CONFIG):
                     raise ValueError("Desk IDs must be nonempty strings")
                 value["desks"][desk] = {"path": desk if "/" in desk else f"objects/rigid/desk/{desk}"}
     return validate_catalog(value)
+
+
+def task_scene(catalog, task, room):
+    """Apply the task's driving calibration without mutating a shared point cloud."""
+    scene = catalog["scenes"][room]
+    profile = catalog["tasks"][task]
+    if "station" not in profile:
+        return scene
+    scene = deepcopy(scene)
+    scene["mobile"] = deepcopy(catalog["scenes"][profile["station"]]["mobile"])
+    match = profile["scenes"][room]
+    if "xy" in match:
+        scene["3dgs"]["pose"][:2] = match["xy"]
+        scene["mobile"]["calibration"] = f"ALOHA {task}, measured route in {room}"
+    return scene
 
 
 def load_task_profile(name, path=DEFAULT_TASK_CONFIG):

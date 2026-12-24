@@ -14,7 +14,8 @@ def place_objects(observation, args, *, resources):
     if any(pose is None for _, _, pose in placements):
         raise ValueError("place_objects requires explicit poses or random declarations")
     from plugin.randomizer.scene import resolve_place
-    command = resolve_place(observation, resources, placements, env_ids=envs)
+    options = {"retry_pair": args["retry_pair"]} if "retry_pair" in args else {}
+    command = resolve_place(observation, resources, placements, env_ids=envs, **options)
     observation = yield command
     return result(observation, "placement")
 
