@@ -1,7 +1,7 @@
 """Application task contract.
 
-``architecture`` declares static assets. ``resample_episode`` samples one layout.
-``reset_session`` restores the selected batch.
+``architecture`` declares static assets. ``resample_episode`` samples one layout
+and ``run_episode`` runs one expert. ``reset_session`` restores the selected batch.
 """
 
 from __future__ import annotations
@@ -11,13 +11,15 @@ from contextvars import ContextVar
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
-from inspect import getfile
+from inspect import getfile, signature
 from functools import cached_property
 from pathlib import Path
 from typing import Any
+from types import SimpleNamespace
 
 from plugin.check import Check, CheckManager
 from plugin.randomizer.catalog import sample_models as sample_models
+from roboevolve.configs.task_runtime import render_instructions
 from roboevolve.scene.world_cfg import WorldCfg
 from roboevolve.utils.config import config_values
 
@@ -52,7 +54,7 @@ class TaskSession(Session):
 
     @classmethod
     def create(cls, manager, instance_id, cfg, *, plugins, configure_task=None):
-        from roboevolve.scene.scene import materialize_world_cfg
+        from roboevolve.runtime import materialize_world_cfg
         from script.collect_data import prepare_session
         native = materialize_world_cfg(cfg)
         task, session = prepare_session(
@@ -115,6 +117,11 @@ def assign_episode_ids(cfg, worlds):
                                                  assigned=assigned, occupied=occupied))
 
 
+# RuntimeManager uses the session factory without importing the task package.
+TaskSession.config_type = TaskCfg
+TaskSession.assign_episode_ids = staticmethod(assign_episode_ids)
+
+
 class BaseTask(ABC):
     """One process-local, batch-capable task object.
 
@@ -125,11 +132,24 @@ class BaseTask(ABC):
 
     _check = None
     instruction_text = ""
+    instruction_source: tuple[str, str] | None = None
     policy_available_entity: tuple[str, ...] = ()
 
     def instruction(self, env_id: int) -> str:
         """Describe the current episode for the selected environment."""
+        if self.instruction_source is not None:
+            return self._instructions(env_id)[0]
         return self.instruction_text
+
+    def instruction_fields(self, env_id: int) -> dict:
+        return {}
+
+    def _instructions(self, env_id: int) -> tuple[str, ...]:
+        return render_instructions(self.instruction_source, self.instruction_text, self.instruction_fields(env_id))
+
+    def instruction_for_env(self, env_id: int) -> str:
+        """Compatibility entry point for existing policy clients."""
+        return self.instruction(env_id)
 
     def resolve_policy_keys(self, available):
         """Select native fields by exact entity identity. The evaluator selects channels."""
@@ -270,6 +290,10 @@ class BaseTask(ABC):
         previous[list(env_ids)] = values
         setattr(self, name, previous)
 
+    def run_episode(self, session: EnvSession, *, steps=30):
+        """Observe a benchmark scene when the task does not supply an expert."""
+        session.scene.wait(steps=steps)
+
     @property
     def episode_ids(self):
         return self.episode_randomizer.episode_ids
@@ -278,7 +302,14 @@ class BaseTask(ABC):
         """Bind replay IDs for tasks that provide per-episode sampling."""
         if type(self).resample_episode is BaseTask.resample_episode:
             return
-        from plugin.randomizer import EpisodeRandomizer, episode_ids_for_world
+        from plugin.randomizer import EpisodeRandomizer
+
+        ids = self._world_episode_ids(cfg)
+        self.episode_randomizer = EpisodeRandomizer(self.task_name, ids)
+        self.episodes = [None] * len(ids)
+
+    def _world_episode_ids(self, cfg):
+        from plugin.randomizer import episode_ids_for_world
 
         options = getattr(self, "cfg", cfg)
         assigned = getattr(options, "episode_ids", None)
@@ -287,16 +318,19 @@ class BaseTask(ABC):
         if assigned is None:
             extras = getattr(options, "extras", {})
             assigned = extras.get("episode_ids", extras.get("episode_seeds"))
-        ids = episode_ids_for_world(cfg.seed, cfg.scene.num_envs, assigned=assigned)
-        self.episode_randomizer = EpisodeRandomizer(self.task_name, ids)
-        self.episodes = [None] * len(ids)
+        return episode_ids_for_world(cfg.seed, cfg.scene.num_envs, assigned=assigned)
 
     def create_session(self, world: Any, *, debug=False, **options: Any) -> Session:
         """Bind a Session to the empty World before architecture declares fields."""
+        arguments = dict(options)
+        parameters = signature(self.run_episode).parameters
+        if "debug" in parameters:
+            arguments["debug"] = debug
         session = TaskSession(self, world.world_id, tuple(range(int(world.cfg.scene.num_envs))),
-                              debug=debug, arguments=dict(options),
+                              debug=debug, arguments=arguments,
                               observation_patterns=tuple(self.cfg.observation_keys))
         session.scheduling = self.cfg.scheduling
+        signature(self.run_episode).bind(session, **arguments)
         if type(self).resample_episode is not BaseTask.resample_episode:
             self.env_builder.on_resample = lambda view: self._prepare_layout(session, view)
         self._bound_world_id = world.world_id
@@ -321,7 +355,8 @@ class BaseTask(ABC):
         if recipe is not None:
             world = self.env_builder.world
             options, background, spacing, selection = recipe.resolve(
-                self.asset_resources, seed=world.cfg.seed, num_envs=world.cfg.scene.num_envs)
+                self.asset_resources, seed=world.cfg.seed, num_envs=world.cfg.scene.num_envs,
+                episode_ids=self.randomization.episode_ids)
             # Constructors only validate/store options. Resolve their input before
             # invoking architecture; retain this task identity and its bound Session.
             configured = type(self)(**options)
@@ -404,6 +439,8 @@ class BaseTask(ABC):
                 actor_type=kind, res_path=path, pose=selected_pose, **options)
         else:
             self.randomization.actor(name or kind, kind, path, selected_pose, options)
+            if self.randomization.episode_ids is not None:
+                options.update(task_id=self.randomization.task_id, episode_ids=self.randomization.episode_ids)
             self.env_builder.declare_actor(name=name or kind, actor_type=kind,
                                           res_path=path, pose=selected_pose, **options)
             result = None
@@ -509,6 +546,24 @@ class BaseTask(ABC):
             return None
         CheckManager.load(plugins).bind(check, world_id=world_id, env_nums=env_nums)
         return check
+
+    def check_observation(self, session: EnvSession):
+        """Give run-time predicates the same selected read/env_ids view as Check."""
+        perception = session.tools("perception")
+        class Descriptions(dict):
+            def __init__(self, describe):
+                super().__init__()
+                self.describe = describe
+
+            def __missing__(self, name):
+                self[name] = self.describe(name)
+                return self[name]
+
+        # Observation readers may pass env_ids; this view keeps the Session selection.
+        return SimpleNamespace(env_ids=session.env_ids,
+            metadata={"robots": Descriptions(lambda name: perception.describe(name)),
+                      "actors": Descriptions(lambda name: perception.describe_actor(name))},
+            read=lambda key, *, env_ids=None: perception.read(key))
 
     def check_result(self, session: EnvSession):
         """Query the registered backend for this session's selected environments."""
