@@ -19,6 +19,14 @@ from plugin.tool.planner.curobo_planner.backend import PlannerBackend, create_ba
 from plugin.tool.planner.curobo_planner.protocol import CollisionWorld, PlanRequest, PlanResponse
 
 
+def planner_python(python=None, *, backend="curobo_v2"):
+    """Explicit interpreter, operator override, backend environment, then the current interpreter."""
+    local = Path(__file__).parent / ".venv/bin/python"
+    if backend == "pink":
+        local = Path(__file__).resolve().parents[4] / ".cache/pink/bin/python"
+    return str(python or os.getenv("PLANNER_PYTHON") or (local if local.is_file() else sys.executable))
+
+
 class PlannerClient(Protocol):
     def request(self, operation: str, payload: Mapping[str, Any]) -> Mapping[str, Any]: ...
     def close(self) -> None: ...
@@ -64,10 +72,20 @@ class PlannerServer:
         if operation == "plan_batch":
             world = payload['world']
             world = None if world is None else CollisionWorld.from_value(world)
-            requests = tuple(PlanRequest.from_dict({**item, 'world': world}) for item in payload["requests"])
-            if not requests:
+            rows = payload["requests"]
+            if not rows:
                 raise ValueError("planning batch cannot be empty")
-            return {"results": [item.to_dict() for item in self.backend.plan_batch(requests)]}
+            groups = {}
+            for index, row in enumerate(rows):
+                pose = tuple(row["world_pose"]) if "world_pose" in row else None
+                groups.setdefault(pose, []).append(index)
+            results = [None] * len(rows)
+            for pose, indices in groups.items():
+                scene = world if pose is None else world.with_pose(pose)
+                requests = tuple(PlanRequest.from_dict({**rows[i], "world": scene}) for i in indices)
+                for i, response in zip(indices, self.backend.plan_batch(requests), strict=True):
+                    results[i] = response.to_dict()
+            return {"results": results}
         if operation != "plan_path":
             raise ValueError(f"unsupported planner operation {operation!r}")
         request = PlanRequest.from_dict(payload)
@@ -102,8 +120,7 @@ class JsonLinePlannerClient:
     """
     def __init__(self, config: Mapping[str, Any], *, python: str | Path | None = None, timeout: float = 120.0, cwd: str | Path | None = None):
         self.config = dict(config)
-        local_python = Path(__file__).parent / ".venv/bin/python"
-        self.python = str(python or (local_python if local_python.is_file() else sys.executable))
+        self.python = planner_python(python)
         self.timeout = float(timeout)
         self.cwd = str(cwd or Path(__file__).resolve().parents[4])
         self._process: subprocess.Popen | None = None

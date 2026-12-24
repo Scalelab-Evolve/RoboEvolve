@@ -227,19 +227,18 @@ class CuroboV2Backend:
             # A path service owns these limits; never raise the embodiment limits.
             velocity, acceleration = self.config['path_limits']
             cspace = robot['kinematics']['cspace']
-            if velocity is not None:
-                import xml.etree.ElementTree as ET
-                joints = ET.parse(robot['kinematics']['urdf_path']).getroot().findall('joint')
-                limits = {joint.get('name'): float(joint.find('limit').get('velocity'))
-                          for joint in joints if joint.get('name') in cspace['joint_names']}
-                native = torch.tensor([limits[name] for name in cspace['joint_names']])
-                scale = torch.as_tensor(cspace.get('velocity_scale', 1.))
-                cspace['velocity_scale'] = torch.minimum(scale, torch.as_tensor(velocity)/native).tolist()
             if acceleration is not None:
                 native = (torch.as_tensor(cspace.get('max_acceleration', 10.)) *
                           torch.as_tensor(cspace.get('acceleration_scale', 1.)))
                 cspace['max_acceleration'] = torch.minimum(native, torch.as_tensor(acceleration)).tolist()
                 cspace['acceleration_scale'] = 1.
+            if velocity is not None:
+                from curobo._src.types.robot import RobotCfg
+                # Cap the loaded limits once. cuRobo 0.9 applies velocity_scale twice.
+                robot = RobotCfg.create(robot)
+                limits = robot.kinematics.get_joint_limits().velocity
+                cap = limits.new_tensor(velocity)
+                limits.clamp_(-cap, cap)
             kwargs['enable_timeopt'] = False
             kwargs.setdefault('num_knots', 64)
         # Native plan_pose shares one capacity across IK, graph seeds and TrajOpt.

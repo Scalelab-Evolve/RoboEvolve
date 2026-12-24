@@ -9,7 +9,8 @@ class ModelSelection(list):
         self.candidates = tuple(candidates)
 
 
-def sample_models(value, category, *, resources, kind="rigid", seed=1234, num_envs=1, exclude=()):
+def sample_models(value, category, *, resources, kind="rigid", seed=1234, num_envs=1, exclude=(),
+                  task_id=None, episode_ids=None, group_size=1):
     if value is not None:
         ids = value if isinstance(value, (tuple, list)) else (value,)
         if not ids or any(type(item) is not int or item < 0 for item in ids):
@@ -23,6 +24,10 @@ def sample_models(value, category, *, resources, kind="rigid", seed=1234, num_en
                          if path.parent.name.isdecimal() and int(path.parent.name) not in exclude})
     if not candidates:
         raise FileNotFoundError(f"No available models for {kind}/{category}")
-    rng = random.Random(f"{seed}:{kind}:{category}")
-    selected = [rng.choice(candidates) for _ in range(num_envs)]
-    return ModelSelection(selected, candidates)
+    if episode_ids is None:
+        rng = random.Random(f"{seed}:{kind}:{category}")
+        selected = [rng.choice(candidates) for _ in range(0, num_envs, group_size)]
+    else:
+        from .slots import episode_rng
+        selected = [episode_rng(task_id, eid).choice(candidates) for eid in episode_ids[::group_size]]
+    return ModelSelection([selected[i // group_size] for i in range(num_envs)], candidates)

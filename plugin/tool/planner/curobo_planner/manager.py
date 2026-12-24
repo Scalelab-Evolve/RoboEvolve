@@ -7,7 +7,6 @@ from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
-import sys
 import threading
 from typing import Any
 
@@ -15,7 +14,7 @@ from roboevolve.runtime.service.service_manager import ServiceCfg, ServiceManage
 
 from plugin.tool.planner.curobo_planner.config import ControlGroupConfig, groups_from_robot
 from plugin.tool.planner.curobo_planner.protocol import PlanRequest, PlanResponse, TargetFrame
-from plugin.tool.planner.curobo_planner.server import PlannerClient, UnixSocketPlannerClient
+from plugin.tool.planner.curobo_planner.server import PlannerClient, UnixSocketPlannerClient, planner_python
 
 
 class CuroboPlannerManager:
@@ -42,10 +41,7 @@ class CuroboPlannerManager:
         self._owns_service_manager = service_manager is None
         self.client_factory = client_factory
         self.backend = str(backend)
-        local_python = Path(__file__).parent / ".venv/bin/python"
-        if self.backend == "pink":
-            local_python = Path(__file__).resolve().parents[4] / ".cache/pink/bin/python"
-        self.python = str(python or (local_python if local_python.is_file() else sys.executable))
+        self.python = planner_python(python, backend=self.backend)
         self.timeout = float(timeout)
         self.backend_options = deepcopy(dict(backend_options or {}))
         self._services: dict[str, str] = {}
@@ -129,11 +125,10 @@ class CuroboPlannerManager:
         if self.backend_options.get("options", {}).get("disable_collision_world", False):
             requests = tuple(replace(request, world=None) for request in requests)
         first = requests[0]
-        # One native scene at a time. Requests with different base transforms
-        # borrow the same backend sequentially, never mix their obstacles.
+        # Share the point cloud on the wire. The server groups exact base poses.
         worlds = {}
         for index, request in enumerate(requests):
-            signature = None if request.world is None else request.world.signature
+            signature = None if request.world is None else request.world.signature[:3]
             limits = ([request.metadata.get('max_velocity'), request.metadata.get('max_acceleration')]
                       if 'cartesian_path' in request.metadata else None)
             worlds.setdefault((signature, json.dumps(limits), request.target_joints is not None), []).append((index, request))
@@ -145,10 +140,12 @@ class CuroboPlannerManager:
             return tuple(output)
         binding = self.groups[first.group]
         for request in requests:
-            if (request.group, request.dt, request.max_attempts, request.world) != (
-                first.group, first.dt, first.max_attempts, first.world
+            if (request.group, request.dt, request.max_attempts) != (
+                first.group, first.dt, first.max_attempts
             ):
-                raise ValueError("batch must share control group, dt, attempts and collision world")
+                raise ValueError("batch must share control group, dt and attempts")
+            if first.world is not None and request.world.geometry != first.world.geometry:
+                raise ValueError("inconsistent geometry for the same collision publication")
             if request.target_joints is None:
                 request.targets(binding.tool_frames)
             elif len(request.target_joints) != len(binding.joint_names):
@@ -158,8 +155,10 @@ class CuroboPlannerManager:
         name = self._service_for(binding, first.dt, (first.world or {}).get("id"), path_limits=path_limits)
         self._ensure_running(name)
         rows = [r.to_dict() for r in requests]
-        for row in rows:
+        for row, request in zip(rows, requests, strict=True):
             row.pop('world', None)
+            if request.world is not None and request.world.pose != first.world.pose:
+                row["world_pose"] = request.world.pose
         result = self.service_manager.request(name, "plan_batch", requests=rows,
             world=None if first.world is None else dict(first.world))
         responses = tuple(PlanResponse.from_dict(item) for item in result["results"])

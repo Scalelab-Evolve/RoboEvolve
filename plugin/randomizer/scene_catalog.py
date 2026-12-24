@@ -1,13 +1,51 @@
 """Application task catalogs and reviewed scene/desk references."""
 from copy import deepcopy
+from functools import cache
 from math import isfinite
+from os import getenv
 from pathlib import Path
 
 from roboevolve.configs import CONFIG_ROOT, read_config
+from roboevolve.configs.task_runtime import task_key
 from roboevolve.scene.background.background_manager import load_background_catalog
 
-TASK_CATEGORIES = ("mobile", "tabletop", "laboratory", "kitchen")
+TASK_CATEGORIES = ("mobile", "tabletop", "laboratory", "kitchen", "autobio")
 DEFAULT_TASK_CONFIG = CONFIG_ROOT / "world/task_config"
+
+
+def is_task_category(name):
+    """Accept built-in categories and project-specific scene catalogs."""
+    return name in TASK_CATEGORIES or (
+        isinstance(name, str) and name.isidentifier() and (DEFAULT_TASK_CONFIG / f"{name}.yml").is_file()
+    )
+
+
+@cache
+def _legacy_modules(directory):
+    """Index old scene keys once, without importing any simulator modules."""
+    modules = {}
+    for path in directory.glob("*.yml"):
+        for key in read_config(path)["tasks"]:
+            if "." in key:
+                continue
+            group, stem = path.stem, key
+            if group == "autobio":
+                if key.endswith("_demo"):
+                    group = "demo"
+                else:
+                    stem = key.removeprefix("autobio_")
+            modules[key] = f"{group}.{stem}"
+    return modules
+
+
+def task_module(name):
+    """Qualified IDs already identify a module. Only old commands use scene keys."""
+    if "." in name:
+        return name
+    try:
+        return _legacy_modules(DEFAULT_TASK_CONFIG)[name]
+    except KeyError:
+        raise ValueError(f"Unknown task: {name!r}") from None
 
 
 def _vector(value, count, path):
@@ -80,12 +118,20 @@ def validate_catalog(value):
         choices = task.get("scenes")
         if not isinstance(choices, dict):
             raise ValueError(f"tasks.{name}.scenes must be a mapping")
+        station = task.get("station")
+        if station is not None and (task.get("category") != "mobile" or
+                                    not value["scenes"].get(station, {}).get("mobile")):
+            raise ValueError(f"tasks.{name}.station requires a calibrated mobile scene")
         for scene, match in choices.items():
             if scene not in value["scenes"]:
                 raise ValueError(f"tasks.{name}.scenes references unknown scene {scene!r}")
             desks = match.get("desks") if isinstance(match, dict) else None
             if not isinstance(desks, list) or not desks or any(desk not in value["desks"] for desk in desks):
                 raise ValueError(f"tasks.{name}.scenes.{scene}.desks contains missing or unknown desks")
+            if "xy" in match:
+                if station is None:
+                    raise ValueError(f"tasks.{name}.scenes.{scene}.xy requires a mobile station")
+                _vector(match["xy"], 2, f"tasks.{name}.scenes.{scene}.xy")
         bounds = task.get("required_surface_bounds")
         if bounds is not None:
             if not isinstance(bounds, list) or len(bounds) != 2:
@@ -102,27 +148,36 @@ def validate_catalog(value):
 
 
 def load_scene_catalog(path=DEFAULT_TASK_CONFIG):
-    """Combine the three task categories with the common background catalog.
+    """Combine task categories with the common background catalog.
 
     Task files contain reviewed scene IDs and desk IDs. Desk paths use the
     published objects/rigid/desk/<ID> convention; geometry comes from assets.
     Runtime loading accepts v2 only; legacy conversion belongs to the offline generator.
     """
     path = DEFAULT_TASK_CONFIG if str(path) == "default" else Path(path).expanduser().resolve()
-    if path.is_dir():
-        documents = [(category, read_config(path / f"{category}.yml")) for category in TASK_CATEGORIES]
-        background_path = path.parent / "background/3dgs.yml"
-    else:
+    overrides = {}
+    if not path.is_dir():
         document = read_config(path)
         if document.get("version", 2) != 2:
             raise ValueError("Only v2 task catalogs are supported")
         if "scenes" in document:
             value = deepcopy(document)
-            value.setdefault("settings", load_background_catalog()["settings"])
+            if "settings" not in value:
+                value["settings"] = load_background_catalog(assets_root=getenv("ROBOEVOLVE_ASSETS"))["settings"]
             return validate_catalog(value)
+        if document.get("extends") == "default":
+            overrides = document["tasks"]
+            path = DEFAULT_TASK_CONFIG
+    if path.is_dir():
+        files = sorted(path.glob("*.yml"))
+        if not files:
+            raise ValueError(f"No task category .yml files in {path}")
+        documents = [(file.stem, read_config(file)) for file in files]
+        background_path = path.parent / "background/3dgs.yml"
+    else:
         documents = [(path.stem, document)]
         background_path = path.parent.parent / "background/3dgs.yml"
-    background = load_background_catalog(background_path)
+    background = load_background_catalog(background_path, assets_root=getenv("ROBOEVOLVE_ASSETS"))
     value = {"version": 2, "env_spacing": 4., "default_scene": background["default_scene"], "settings": background["settings"],
              "scenes": background["scenes"], "tasks": {}, "desks": {}}
     for category, document in documents:
@@ -134,6 +189,11 @@ def load_scene_catalog(path=DEFAULT_TASK_CONFIG):
             raise ValueError(f"Tasks occur in multiple categories: {sorted(duplicate)}")
         value["tasks"].update({name: {"env_spacing": document.get("env_spacing", 4.), **task, "category": category}
                                for name, task in tasks.items()})
+    # Replace room maps before deriving desk paths. Other task profiles stay intact.
+    for name, patch in overrides.items():
+        if name not in value["tasks"]:
+            raise ValueError(f"Unknown task in catalog overrides: {name}")
+        value["tasks"][name].update(patch)
     for task in value["tasks"].values():
         for match in task.get("scenes", {}).values():
             for desk in match.get("desks", []):
@@ -143,9 +203,25 @@ def load_scene_catalog(path=DEFAULT_TASK_CONFIG):
     return validate_catalog(value)
 
 
+def task_scene(catalog, task, room):
+    """Apply the task's driving calibration without mutating a shared point cloud."""
+    scene = catalog["scenes"][room]
+    task = task_key(task)
+    profile = catalog["tasks"][task]
+    if "station" not in profile:
+        return scene
+    scene = deepcopy(scene)
+    scene["mobile"] = deepcopy(catalog["scenes"][profile["station"]]["mobile"])
+    match = profile["scenes"][room]
+    if "xy" in match:
+        scene["3dgs"]["pose"][:2] = match["xy"]
+        scene["mobile"]["calibration"] = f"ALOHA {task}, measured route in {room}"
+    return scene
+
+
 def load_task_profile(name, path=DEFAULT_TASK_CONFIG):
     catalog = load_scene_catalog(path)
     try:
-        return deepcopy(catalog["tasks"][name])
+        return deepcopy(catalog["tasks"][task_key(name)])
     except KeyError:
         raise ValueError(f"No reviewed scene pool for task {name!r}") from None

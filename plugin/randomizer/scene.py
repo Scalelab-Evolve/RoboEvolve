@@ -4,14 +4,17 @@ Consumes only Observation and a resource catalog. Never imports a World, reads
 native handles, or submits commands. Executors consume its resolved commands.
 """
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 import torch
 
 from roboevolve.interface import CreateScene, ReplaceScene, PlaceScene
 from roboevolve.interface import ActorDeclaration
 from roboevolve.utils.pose import Pose
-from .declarations import SceneLayout, RandomPose, SurfaceRelativePose, actor_parameters
-from .layout import convex_hull
+from .declarations import (
+    RandomActor, RandomClothPose, RandomPose, SceneLayout, SurfaceRelativePose, actor_parameters, episode_generators,
+)
+from .layout import PlacementError, convex_hull, pair_retry_draws
 from .collision import actor_parts, include_parts, transform_parts
 
 
@@ -132,14 +135,20 @@ def resolve_create(observation, resources, declarations=(), *, env_ids, robots=(
         cfg = replace(cfg, pose=options.get('pose', cfg.pose))
         options['pose'] = resolve_robot_pose(cfg, occupied, len(env_ids), resources,
             areas=layout.areas, seed=seed, background_collision=cloud,
-            collision_exclusions=collision_exclusions)
+            collision_exclusions=collision_exclusions, task_id=task_id, episode_ids=episode_ids)
         resolved_robots.append(options)
     for declaration in declarations:
         pose = declaration.pose
+        if isinstance(pose, RandomClothPose):
+            if episode_ids is None:
+                pose = Pose(pose.sample(metadata['num_envs'], seed)[list(env_ids)])
+            else:
+                pose = pose.sample(metadata['num_envs'], seed, env_ids=env_ids,
+                                   task_id=task_id, episode_ids=episode_ids)
         if replacing and pose is None:
             pose = Pose(observation.read(f'layout/actor/{declaration.name}/pose', env_ids=env_ids).cpu())
         layout.actors.append(replace(declaration, pose=pose))
-    entries, poses = layout.resolve(resources, num_envs=len(env_ids), seed=seed,
+    entries, poses = layout.resolve(resources, num_envs=len(env_ids), env_ids=env_ids, seed=seed,
         task_id=task_id, episode_ids=episode_ids,
         supports=supports, occupied=occupied, check_fixed=True, background_collision=cloud)
     resolved = tuple(replace(item, res_path=tuple(entry.resource.usd_path for entry in entries[item.name]),
@@ -153,7 +162,15 @@ def resolve_create(observation, resources, declarations=(), *, env_ids, robots=(
                         env_ids=env_ids, expected_revision=metadata['revision'])
 
 
-def resolve_place(observation, resources, placements, *, env_ids):
+def resolved_actor(declaration, entries, pose):
+    """Encode a checked pose and its concrete native resources for BuildView."""
+    options = {k: v for k, v in declaration.options.items() if k != 'collision_exclusions'}
+    options.setdefault('scale', entries[0].metadata.get('scale', (1., 1., 1.)))
+    return replace(declaration, res_path=tuple(entry.resource.usd_path for entry in entries),
+                   pose=pose, options=options)
+
+
+def resolve_place(observation, resources, placements, *, env_ids, retry_pair=None, task_id=None, episode_ids=None):
     placements = tuple(placements)
     metadata = observation.metadata['scene_layout']
     direct = []
@@ -170,7 +187,8 @@ def resolve_place(observation, resources, placements, *, env_ids):
         else:
             ordinary.append((kind, name, pose))
     if direct:
-        response = resolve_place(observation, resources, ordinary, env_ids=env_ids)
+        response = resolve_place(observation, resources, ordinary, env_ids=env_ids, retry_pair=retry_pair,
+                                 task_id=task_id, episode_ids=episode_ids)
         return PlaceScene((*response.placements, *direct), env_ids=response.env_ids,
                           expected_revision=response.expected_revision)
     names = tuple(name for _, name, _ in placements)
@@ -194,20 +212,99 @@ def resolve_place(observation, resources, placements, *, env_ids):
             bbox = moving[name][1]
             cfg = SimpleNamespace(name=name, pose=pose, metadata={'layout_bbox': bbox})
             robot_poses[name] = resolve_robot_pose(cfg, occupied, len(env_ids), resources,
-                areas=layout.areas, seed=seed, background_collision=cloud, collision_parts=moving[name][5])
-    _, poses = layout.resolve(resources, num_envs=len(env_ids), seed=seed,
+                areas=layout.areas, seed=seed, background_collision=cloud, collision_parts=moving[name][5],
+                task_id=task_id, episode_ids=episode_ids)
+    _, poses = layout.resolve(resources, num_envs=len(env_ids), env_ids=env_ids, seed=seed,
         supports=supports, occupied=occupied, check_fixed=True, resources_by_actor=entries,
-        background_collision=cloud)
+        background_collision=cloud, retry_pair=retry_pair, task_id=task_id, episode_ids=episode_ids)
     return PlaceScene(tuple((kind, name, poses[name] if kind == 'actor' else robot_poses[name])
                             for kind, name, _ in placements), env_ids=env_ids,
                       expected_revision=metadata['revision'])
 
 
-def declare_actor(observation, resources, *, name, actor_type, res_path, pose=None, **options):
+def recover_creation_pair(observation, resources, primary, companion, error, *, task_id=None, episode_ids=None):
+    """Repair failed companion declarations against the existing construction geometry."""
+    if companion.name != error.asset_name or not all(isinstance(a.pose, RandomPose) for a in (primary, companion)):
+        raise error
+    meta = observation.metadata['scene_layout']
+    seed = None if meta['seed'] is None else meta['seed'] + meta['revision']
+    current = observation.read(f'layout/actor/{primary.name}/pose').cpu()
+    _, generators = episode_generators(task_id, episode_ids, len(current))
+    primary_poses = None
+    companion_poses = {row: value[0] for row, value in error.accepted.items()}
+    for row in error.env_ids:
+        supports, occupied = geometry(observation, resources, (row,))
+        cloud = background_cloud(observation, (row,))
+        retry_base, retry_row = (seed, row) if generators is None else (generators[row].initial_seed(), 0)
+
+        def sample(actor, obstacles, retry_seed):
+            layout = SceneLayout()
+            layout.areas = list(meta['areas'])
+            layout.actors = [replace(actor, res_path=(actor.res_path[row],))]
+            _, poses = layout.resolve(resources, num_envs=1, env_ids=(retry_row,), seed=retry_seed,
+                supports=supports, occupied=obstacles, check_fixed=True, background_collision=cloud)
+            return poses[actor.name]
+
+        for redraw, retry_seed in pair_retry_draws(retry_base, retry_row):
+            try:
+                obstacles = occupied
+                if redraw:
+                    new = sample(primary, [item for item in occupied if item[0] != primary.name], retry_seed)
+                    # A separately created actor uses external geometry, exactly like the normal declaration.
+                    obstacles = [(name, box, new if name == primary.name else pose, *rest)
+                                 for name, box, pose, *rest in occupied]
+                pose = sample(companion, obstacles, retry_seed + int(redraw))
+            except PlacementError:
+                continue
+            if redraw:
+                if primary_poses is None:
+                    # Existing rows already have normalized quaternions. A second normalization can
+                    # change their last bit, so copy their verified values before replacing pairs.
+                    primary_poses = Pose(current)
+                    primary_poses[:].copy_(current)
+                primary_poses[:][row].copy_(new[:][0])
+            companion_poses[row] = pose[:][0]
+            break
+        else:
+            raise error
+    return primary_poses, Pose(torch.stack([companion_poses[row] for row in range(len(current))]))
+
+
+def declare_actor(observation, resources, *, name, actor_type, res_path, pose=None,
+                  asset_group_size=1, pose_samplers=None, task_id=None, episode_ids=None, **options):
     path, pose = actor_parameters(res_path, pose, random_actor=options.pop('random_actor', None),
                                   random_pose=options.pop('random_pose', None))
-    return resolve_create(observation, resources, (ActorDeclaration(name, actor_type, path, pose, options),),
-                          env_ids=tuple(range(observation.metadata['scene_layout']['num_envs'])))
+    layout = observation.metadata["scene_layout"]
+    count = layout["num_envs"]
+    if asset_group_size > 1 and isinstance(path, RandomActor):
+        seed = None if layout["seed"] is None else layout["seed"] + layout["revision"]
+        groups = SceneLayout()
+        groups.actors = [ActorDeclaration("asset", actor_type, path, Pose.identity(device="cpu"))]
+        # Each group shares the asset of its first episode, but samples poses independently.
+        group_ids = None if episode_ids is None else episode_ids[::asset_group_size]
+        entries, _ = groups.resolve(resources, num_envs=(count + asset_group_size - 1) // asset_group_size,
+                                    seed=seed, task_id=task_id, episode_ids=group_ids)
+        path = [entries["asset"][i // asset_group_size].resource.usd_path for i in range(count)]
+    initial = pose
+    if isinstance(pose, RandomClothPose) and episode_ids is None:
+        initial = pose.sample(count, layout["seed"])
+    command = resolve_create(observation, resources, (ActorDeclaration(name, actor_type, path, initial, options),),
+                             env_ids=tuple(range(count)), task_id=task_id, episode_ids=episode_ids)
+    if pose_samplers is not None and isinstance(pose, (RandomPose, RandomClothPose)):
+        pose_samplers[name] = partial(resample_actor, resources=resources, name=name, pose=pose)
+    return command
+
+
+def resample_actor(observation, resources, name, pose, seed):
+    """Resample a resident pose without drawing new assets or advancing the layout."""
+    layout = observation.metadata["scene_layout"]
+    count = layout["num_envs"]
+    if isinstance(pose, RandomClothPose):
+        return pose.sample(count, seed)
+    metadata = dict(observation.metadata, scene_layout=dict(layout, seed=seed, revision=0))
+    view = SimpleNamespace(metadata=metadata, read=observation.read)
+    command = resolve_place(view, resources, (("actor", name, pose),), env_ids=tuple(range(count)))
+    return command.placements[0][2]
 
 
 def declare_robot(observation, resources, **options):
@@ -231,7 +328,7 @@ def _corners(bbox, pose, scale):
 
 
 def resolve_robot_pose(cfg, occupied, count, resources, *, areas=(), seed=None, background_collision=None,
-                       collision_parts=None, collision_exclusions=()):
+                       collision_parts=None, collision_exclusions=(), task_id=None, episode_ids=None):
     from plugin.randomizer.declarations import RandomPose, interval
     from plugin.randomizer.layout import Layout
     request = cfg.pose
@@ -253,8 +350,9 @@ def resolve_robot_pose(cfg, occupied, count, resources, *, areas=(), seed=None, 
         collision_parts = (tuple(part[0] for part in geometry.transformed()),)*count
     if collision_parts is not None:
         bbox = include_parts(bbox, collision_parts)
+    _, generators = episode_generators(task_id, episode_ids, count)
     sampler = Layout(plane_poses=Pose(Pose.identity(device="cpu")[:].expand(count,-1)),
-                     bounds=((-1e6,-1e6),(1e6,1e6)),seed=seed,
+                     bounds=((-1e6,-1e6),(1e6,1e6)), seed=seed, row_generators=generators,
                      z_min=request.collision_z_min if fixed is None else 0.,
                      z_max=request.collision_z_max if fixed is None else None)
     if background_collision is not None:

@@ -15,6 +15,21 @@ def local_mode(mode):
         raise ValueError('Tools accept env-local poses only; convert world poses before calling')
 
 
+@skill(signals=('targets',))
+def move_arm_joints(ctx, joints, targets, ticks):
+    """Interpolate measured joint waypoints [env, waypoint, joint] without commanding other joints."""
+    q = ctx.qpos
+    stops = torch.cat((q[:, joints].unsqueeze(0), targets.transpose(0, 1)))
+    phase = torch.linspace(0., 1., ticks, device=q.device, dtype=q.dtype)[1:, None, None]
+    piece = torch.lerp(stops[:-1, None], stops[1:, None], phase.square() * (3. - 2. * phase))
+    positions = q.expand(piece.size(0) * piece.size(1), -1, -1).clone()
+    positions[..., joints] = piece.flatten(0, 1)
+    mask = torch.zeros_like(positions, dtype=torch.bool)
+    mask[..., joints] = True
+    return ActionCommand(ctx.observation.metadata['world_id'], ctx.envs, ctx.common['robot'],
+                         groups={'joint': ControlGroup(positions, mask)})
+
+
 @skill(signals=('target_pose', 'poses'), positional=('target_pose',))
 def move_to_pose(ctx, target_pose=None, mode='local', *, poses=None, max_skipped_waypoints=-1,
                  path_tolerance=(.002, .035), final_tolerance=(.002, .035)):
@@ -373,5 +388,6 @@ def select_path(ctx, candidates, grasp_mode=None, candidate_mask=None, return_in
 
 
 def register(manager):
-    register_tools(manager, (move_to_pose, move_to_pose_local, move_by_displacement, lift, rotate_gripper,
-                            rotate_gripper_pitch, back_to_origin, follow_path, get_tcp_pose, get_forward_offset, select_path))
+    register_tools(manager, (move_arm_joints, move_to_pose, move_to_pose_local, move_by_displacement,
+                             lift, rotate_gripper, rotate_gripper_pitch, back_to_origin, follow_path,
+                             get_tcp_pose, get_forward_offset, select_path))

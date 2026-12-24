@@ -3,8 +3,9 @@ from copy import deepcopy
 from pathlib import Path
 import random
 
+from roboevolve.configs.task_runtime import task_key
 from roboevolve.scene.background.background_manager import scene_background
-from .scene_catalog import DEFAULT_TASK_CONFIG, load_scene_catalog
+from .scene_catalog import DEFAULT_TASK_CONFIG, load_scene_catalog, task_scene
 
 
 # desk/0 rear y=-0.40 minus the ALOHA layout front y=-0.45: 5 cm.
@@ -13,7 +14,7 @@ TABLE_ROBOT_BOX = ((-.32, -1.05), (.32, -.45))
 
 
 def _select_scene(task_name, *, resources, seed, task_options=None, pool_path=DEFAULT_TASK_CONFIG,
-                  scene_id=None, random_task_assets=False, num_envs=1, background_settings=None):
+                  scene_id=None, random_task_assets=False, num_envs=1, background_settings=None, episode_ids=None):
     """One background per World, independently sampled tables/objects per env.
 
     Model IDs are explicit per-env assignments, shared by matching bowl and
@@ -27,7 +28,9 @@ def _select_scene(task_name, *, resources, seed, task_options=None, pool_path=DE
     if task_name not in pool["tasks"]:
         raise ValueError(f"No reviewed scene pool for task {task_name!r}")
     profile = pool["tasks"][task_name]
-    available = {name: match["desks"] for name, match in profile["scenes"].items()}
+    excluded_desks = profile.get("excluded_desks", ())
+    available = {name: [desk for desk in match["desks"] if desk not in excluded_desks]
+                 for name, match in profile["scenes"].items()}
     if not available:
         raise ValueError(f"Task {task_name!r} has no predefined scenes; provide an explicit background")
     if scene_id is not None and scene_id not in available:
@@ -59,7 +62,7 @@ def _select_scene(task_name, *, resources, seed, task_options=None, pool_path=DE
                              "complete asset metadata.surface or provide an explicit table")
     if scene_id is None:
         scene_id = RandomBackground(tuple(available)).resolve(seed=seed)
-    scene = pool["scenes"][scene_id]
+    scene = task_scene(pool, task_name, scene_id)
     mobile = scene.get("mobile") if profile.get("category") == "mobile" else None
     if mobile:
         options.setdefault("chassis_goal", list(mobile["chassis_goal"]))
@@ -81,6 +84,14 @@ def _select_scene(task_name, *, resources, seed, task_options=None, pool_path=DE
         options["table"] = {"res_path": tables[0], "random_actor": tables, **placement, **table}
     rng = random.Random(f"{seed}:{task_name}:objects")
     from .catalog import ModelSelection
+    from .slots import episode_ids_for_world, episode_rng
+
+    # Keep category selection on the World stream. A keyed row must replay even
+    # when the same episode is built alone or moved to another batch position.
+    rows = [rng] * num_envs
+    if episode_ids is not None:
+        ids = episode_ids_for_world(None, num_envs, assigned=episode_ids)
+        rows = [episode_rng(task_name, eid) for eid in ids]
     for spec in profile["assets"]:
         name = spec["option"]
         if name == "bottle":
@@ -89,14 +100,14 @@ def _select_scene(task_name, *, resources, seed, task_options=None, pool_path=DE
                 bottle["random_actor"] = [str((assets / "objects" / spec["kind"] / spec["category"] / str(i)).resolve(strict=True))
                                            for i in spec["ids"]]
         elif random_task_assets and name not in options:
-            options[name] = ModelSelection([rng.choice(spec["ids"]) for _ in range(num_envs)], spec['ids'])
+            options[name] = ModelSelection([row.choice(spec["ids"]) for row in rows], spec["ids"])
     if random_task_assets and profile.get("objects") and "object_category" not in options and "object_id" not in options:
         obj = rng.choice(profile["objects"])
         ids = [entry["id"] for entry in profile["objects"] if entry["category"] == obj["category"]]
         # One actor cannot mix rigid and articulated object families. Choose
         # its category per World, then its model independently for each env.
-        options.update(object_category=obj["category"],
-                       object_id=ModelSelection([rng.choice(ids) for _ in range(num_envs)] if num_envs > 1 else [obj['id']], ids))
+        models = [obj['id']] if num_envs == 1 and episode_ids is None else [row.choice(ids) for row in rows]
+        options.update(object_category=obj["category"], object_id=ModelSelection(models, ids))
     background = scene_background(pool["settings"] if background_settings is None else background_settings, scene)
     if mobile:
         if "collision" in mobile:
@@ -110,6 +121,9 @@ def _select_scene(task_name, *, resources, seed, task_options=None, pool_path=DE
         background["3dgs"].pop("asset", None)
     hdr = background.get("hdr")
     if hdr and hdr.get("asset") and hdr.get("enabled", True):
+        if "default_hdr" in profile and scene.get("light") is None:
+            default = assets / profile["default_hdr"]
+            hdr["asset"] = str(default.parent / (scene.get("hdr") or {}).get("asset", default.name))
         try:
             hdr["asset"] = str(resources.load_background("hdr", hdr["asset"]).path)
         except FileNotFoundError:
@@ -128,14 +142,14 @@ def _select_scene(task_name, *, resources, seed, task_options=None, pool_path=DE
 
 def select_scene(task_name, *, seed, task_options=None, pool_path=DEFAULT_TASK_CONFIG,
                  assets_root=None, scene_id=None, random_task_assets=False, num_envs=1, resources=None,
-                 background_settings=None):
+                 background_settings=None, episode_ids=None):
     """Entry-point composition may own a catalog; application callers can share one."""
     if resources is None:
         from roboevolve.scene.layout import ResourceManager
         with ResourceManager(assets_root=assets_root) as resources:
             return select_scene(task_name, seed=seed, task_options=task_options, pool_path=pool_path,
                 scene_id=scene_id, random_task_assets=random_task_assets, num_envs=num_envs, resources=resources,
-                background_settings=background_settings)
-    return _select_scene(task_name, resources=resources, seed=seed, task_options=task_options,
+                background_settings=background_settings, episode_ids=episode_ids)
+    return _select_scene(task_key(task_name), resources=resources, seed=seed, task_options=task_options,
         pool_path=pool_path, scene_id=scene_id, random_task_assets=random_task_assets, num_envs=num_envs,
-        background_settings=background_settings)
+        background_settings=background_settings, episode_ids=episode_ids)
