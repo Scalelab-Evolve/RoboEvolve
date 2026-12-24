@@ -1,0 +1,15 @@
+defaults:
+  - ../../plugin/eval@tool: act_aloha
+  - _self_
+
+# This shelf is reachable without driving the mobile base.
+collect_config: supermarket.yml
+task_options:
+  include_sensors: true
+tasks:
+  - supermarket.A_get_drink
+
+settle_steps: 30
+run:
+  max_steps: 1200
+  execution_horizon: 1

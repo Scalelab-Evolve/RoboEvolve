@@ -1,0 +1,29 @@
+defaults:
+  - ../../../plugin/eval@tool: aloha
+  - _self_
+
+tasks_from: roboevolve-v0.2.0.yml
+settle_steps: 30
+
+# Budgets count control steps, including mobile navigation.
+max_steps:
+  tabletop.turn_switch: 1020
+  tabletop.open_laptop: 3540
+  tabletop.open_microwave: 3540
+  tabletop.put_object_cabinet: 4200
+  mobile.put_bottles_dustbin_mobile: 2400
+  mobile.place_pizza_oven_mobile: 6000
+  autobio.screw_loose: 5900
+  autobio.transfer_tube: 900
+  tabletop.pour_drink: 1800
+  tabletop.fold_cloth: 2400
+
+run:
+  execution_horizon: 8
+
+# Cloth attachment is applied only during fold_cloth.
+attachment:
+  actor: shirt
+  close_threshold: 0.2
+  open_threshold: 0.2
+  capture_radius: 0.02

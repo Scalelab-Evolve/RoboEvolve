@@ -1,0 +1,7 @@
+defaults:
+  - base.yml
+  - _self_
+
+run:
+  execution_horizon: 15
+  targets_per_second: 15

@@ -1,0 +1,13 @@
+defaults:
+  - aloha.yml
+  - _self_
+
+# Each ACT gripper command drives both fingers.
+connection:
+  evaluation_id: evolve-act
+policy_observation:
+  state/left_ee_joint_state: {indices: [6]}
+  state/right_ee_joint_state: {indices: [14]}
+actions:
+  left_ee_joint_state: {indices: [0, 0]}
+  right_ee_joint_state: {indices: [0, 0]}
