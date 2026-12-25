@@ -1,34 +1,40 @@
-# RoboEvolve
+<h1 align="center">
+  <a href="images/teaser.jpg"><img src="images/teaser.jpg" width="100%" alt="RoboEvolve · 十项 ALOHA 双臂操作任务，涵盖刚体、关节物体、流体和柔性体"></a>
+</h1>
 
-[English](../README.md) · 简体中文 · [项目官网](https://scalelab-evolve.github.io/roboevolve.github.io/?lang=zh) · [任务演示](https://scalelab-evolve.github.io/roboevolve.github.io/?lang=zh#tasks) · [排行榜](https://scalelab-evolve.github.io/roboevolve.github.io/leaderboard.html?lang=zh) · [使用文档](https://scalelab-evolve.github.io/docs/zh/docs/roboevolve/) · [版本发布](https://github.com/Scalelab-Evolve/RoboEvolve/releases)
+<p align="center">
+  <a href="../README.md">English</a> · <strong>简体中文</strong>
+  <!--
+  &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/roboevolve.github.io/?lang=zh">项目主页</a>
+  &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/roboevolve.github.io/?lang=zh#tasks">任务演示</a>
+  &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/roboevolve.github.io/leaderboard.html?lang=zh">排行榜</a>
+  -->
+  &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/docs/zh/docs/roboevolve/">使用文档</a>
+  &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/docs/zh/docs/roboevolve/install/">安装指南</a>
+  &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/docs/zh/docs/roborsibench/">RoboRSIBench</a>
+</p>
 
-RoboEvolve 是用于采集专家示范和评测机器人策略的仿真平台。每个任务定义场景、语言指令和成功条件。使用相同的场景配置和种子时，可以使用 episode ID 复现采样得到的布局。
+**RoboEvolve** 是面向机器人学习的模块化仿真平台。你可以在同一组任务上采集专家示范、评测机器人策略，沿用相同的场景、语言指令和成功判据。
 
-## 最新进展
+## 📰 最新动态
 
-**ALOHA 操作任务集**新增十项任务，每项都提供专家脚本，支持通过 [XPolicyLab 配置](../config/script/eval/roboevolve-v0.2.0.yml)评测策略。
+- **2026-12-25** · **v0.2.0 预览版**新增 ALOHA 操作任务集。十项双臂任务涵盖桌面操作、移动操作、实验室自动化、液体倾倒和衣物折叠，每项都配有专家脚本。
+- **2026-12-20** · **RoboRSIBench** 覆盖超市、厨房和实验室三个场景的 [30 项任务](https://scalelab-evolve.github.io/docs/zh/docs/roborsibench/tasks/)，评测机器人策略能否将练习中积累的经验用于盲考。[代码仓库](https://github.com/Scalelab-Evolve/RoboRSIBench)（需访问权限）
 
-| 任务类别 | 任务 | 默认物理求解器 |
-| --- | --- | --- |
-| [桌面操作](../task/tabletop) | 拨动开关、打开笔记本电脑、打开微波炉、将物品放入抽屉 | Newton MJWarp |
-| [移动操作](../task/mobile) | 将两个瓶子投入垃圾桶、将披萨盘放入烤箱 | Newton MJWarp |
-| [AutoBio](../task/autobio) | 拧松试管盖、在试管架之间转移试管 | MuJoCo AutoBio |
-| [流体与布料](../task/tabletop) | 倒饮料、折叠衣物 | LambdaSim |
+## ✨ 核心特性
 
-布料和流体任务需在仿真环境的 Python 3.12 下运行 `bash roboevolve/engine/physics/lambdasim/setup-lambdasim.sh`。脚本将 [LambdaSim](https://github.com/MooreThreads/MT-LambdaSim) 1.0.0 的 wheel 安装到项目缓存。NVIDIA GPU 需要支持 Vulkan 1.4。
+- **采集与评测**　[专家采集](../config/script/collect/roboevolve-v0.2.0.yml)和[策略评测](../config/script/eval/roboevolve-v0.2.0/base.yml)共用一份任务清单。你可以通过 [XPolicyLab](https://github.com/XPolicyLab/XPolicyLab) 接入自己的策略。
+- **场景复现**　在多个并行环境中随机采样物体和布局。使用相同的资产、场景配置、随机种子和回合编号，可以复现初始布局。
+- **物理与渲染**　按任务选择[物理后端](../roboevolve/engine/physics)和[渲染器](../roboevolve/engine/renderer)。倒饮料和折叠上衣默认使用 [LambdaSim](https://github.com/MooreThreads/MT-LambdaSim)。
 
-超市、厨房和实验室的基准评测使用 [RoboRSIBench](https://github.com/Scalelab-Evolve/RoboRSIBench)。其[资产包](https://www.modelscope.cn/datasets/byml2024/RoboRSIBenchAssets)与 ALOHA 任务资产需分别准备。
+## 🤝 致谢
 
-## 运行专家采集
+RoboEvolve 基于 [Isaac Lab](https://github.com/isaac-sim/IsaacLab) 和 [Newton](https://github.com/newton-physics/newton) 构建。感谢以下团队的支持。
 
-安装仿真环境、任务资产和求解器依赖后，在仓库根目录运行拨动开关的专家脚本。该示例无需启动策略服务。
+- **[群核科技](https://www.manycoretech.com/)** 提供了任务场景中的桌子模型，其 SpatialVerse 研究团队开放了用于场景背景的 [InteriorGS](https://huggingface.co/datasets/spatialverse/InteriorGS) 3DGS 点云资产。
+- **[摩尔线程](https://www.mthreads.com/)** 提供了 [LambdaSim](https://github.com/MooreThreads/MT-LambdaSim) 仿真器，支持折叠上衣任务中的柔性体仿真和倒饮料任务中的流体仿真。
+- **[AutoBio](https://github.com/autobio-bench/AutoBio)** 团队提供了实验室任务使用的 `meshplane` 流体求解器。
 
-```bash
-bash script/launch/collect.sh --task tabletop.turn_switch
-```
+## ⚖️ 许可
 
-任务 ID 和默认参数见[采集配置](../config/script/collect/roboevolve-v0.2.0.yml)。使用文档介绍了并行采集、轨迹回放与策略评测。
-
-## 许可
-
-[Apache 2.0 许可证](../LICENSE) · [第三方声明](../NOTICE)。资产、求解器 SDK 和策略权重单独分发，适用各自的许可条款。
+RoboEvolve 采用 [Apache 2.0 许可证](../LICENSE)。第三方条款见 [NOTICE](../NOTICE)。资产、求解器 SDK 和策略权重适用各自的许可条款。
