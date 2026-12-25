@@ -1,34 +1,40 @@
-# RoboEvolve
+<h1 align="center">
+  <a href="docs/images/teaser.jpg"><img src="docs/images/teaser.jpg" width="100%" alt="RoboEvolve · Ten ALOHA tasks spanning rigid and articulated objects, fluids and cloth"></a>
+</h1>
 
-English · [简体中文](docs/README_zh.md) · [Website](https://scalelab-evolve.github.io/roboevolve.github.io/?lang=en) · [Demos](https://scalelab-evolve.github.io/roboevolve.github.io/?lang=en#tasks) · [Leaderboard](https://scalelab-evolve.github.io/roboevolve.github.io/leaderboard.html?lang=en) · [Documentation](https://scalelab-evolve.github.io/docs/en/docs/roboevolve/) · [Releases](https://github.com/Scalelab-Evolve/RoboEvolve/releases)
+<p align="center">
+  <strong>English</strong> · <a href="docs/README_zh.md">简体中文</a>
+  <!--
+  &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/roboevolve.github.io/?lang=en">Website</a>
+  &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/roboevolve.github.io/?lang=en#tasks">Demos</a>
+  &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/roboevolve.github.io/leaderboard.html?lang=en">Leaderboard</a>
+  -->
+  &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/docs/en/docs/roboevolve/">Documentation</a>
+  &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/docs/en/docs/roboevolve/install/">Installation</a>
+  &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/docs/en/docs/roborsibench/">RoboRSIBench</a>
+</p>
 
-RoboEvolve is a robot simulation platform for collecting expert demonstrations and evaluating policies. Each task defines its scene, language instruction and success criteria. Episode IDs let you replay a sampled layout with the same scene settings and seed.
+**RoboEvolve** is a modular simulation platform for robot learning. Collect expert demonstrations and evaluate policies on the same tasks, with shared scenes, language instructions and success criteria.
 
-## What's new
+## 📰 News
 
-The **ALOHA Manipulation Suite** adds ten tasks with scripted experts and an [XPolicyLab evaluation profile](config/script/eval/roboevolve-v0.2.0.yml).
+- **2026-12-25** · **v0.2.0 Preview** introduces the ALOHA Manipulation Suite. Its ten bimanual tasks span tabletop and mobile manipulation, lab automation, pouring and cloth folding. Each task includes a scripted expert.
+- **2026-12-20** · **RoboRSIBench** evaluates how policies apply experience from practice to held-out trials across [30 tasks](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/tasks/) in a supermarket, a kitchen and a laboratory. [Code repository](https://github.com/Scalelab-Evolve/RoboRSIBench) (access required)
 
-| Task family | Tasks | Default physics |
-| --- | --- | --- |
-| [Tabletop](task/tabletop) | Flip a switch, open a laptop or microwave, put objects in a drawer | Newton MJWarp |
-| [Mobile](task/mobile) | Drop two bottles into a bin, place a pizza pan in an oven | Newton MJWarp |
-| [AutoBio](task/autobio) | Loosen a tube cap, transfer a tube between racks | MuJoCo AutoBio |
-| [Liquids and cloth](task/tabletop) | Pour a drink, fold a garment | LambdaSim |
+## ✨ Highlights
 
-For cloth and liquid tasks, run `bash roboevolve/engine/physics/lambdasim/setup-lambdasim.sh` in the simulator’s Python 3.12 environment. It installs the [LambdaSim](https://github.com/MooreThreads/MT-LambdaSim) 1.0.0 wheels in a project-local cache. NVIDIA GPUs require Vulkan 1.4.
+- **From demonstrations to evaluation.** [Expert collection](config/script/collect/roboevolve-v0.2.0.yml) and [policy evaluation](config/script/eval/roboevolve-v0.2.0/base.yml) share one task list. Connect your own policy through [XPolicyLab](https://github.com/XPolicyLab/XPolicyLab).
+- **Reproducible scenes.** Vary objects and layouts across parallel environments. Recreate a starting layout with the same assets, scene settings, seed and episode ID.
+- **Physics and rendering.** Choose a [physics backend](roboevolve/engine/physics) and a [renderer](roboevolve/engine/renderer) for each task. Pouring and folding use [LambdaSim](https://github.com/MooreThreads/MT-LambdaSim) by default.
 
-The supermarket, kitchen and laboratory benchmarks use [RoboRSIBench](https://github.com/Scalelab-Evolve/RoboRSIBench). Its [asset pack](https://www.modelscope.cn/datasets/byml2024/RoboRSIBenchAssets) is separate from the ALOHA assets.
+## 🤝 Acknowledgments
 
-## Run an expert
+RoboEvolve builds on [Isaac Lab](https://github.com/isaac-sim/IsaacLab) and [Newton](https://github.com/newton-physics/newton). We thank the following teams for their contributions.
 
-Install the simulator, task assets and solver dependencies. From the repository root, run the switch expert without a policy server.
+- **[Manycore Tech Inc.](https://www.manycoretech.com/)** provided the table models used in our tasks. Its SpatialVerse Research Team released the [InteriorGS](https://huggingface.co/datasets/spatialverse/InteriorGS) 3D Gaussian Splatting (3DGS) point clouds used for scene backgrounds.
+- **[Moore Threads](https://en.mthreads.com/)** provided [LambdaSim](https://github.com/MooreThreads/MT-LambdaSim), the simulator we use for cloth deformation in shirt folding and fluid dynamics in drink pouring.
+- **[AutoBio](https://github.com/autobio-bench/AutoBio)** provided the `meshplane` liquid solver used in laboratory tasks.
 
-```bash
-bash script/launch/collect.sh --task tabletop.turn_switch
-```
+## ⚖️ License
 
-See the [collection profile](config/script/collect/roboevolve-v0.2.0.yml) for task IDs and defaults. The documentation covers parallel collection, trajectory replay and policy evaluation.
-
-## License
-
-[Apache 2.0](LICENSE) · [Third-party notices](NOTICE). Assets, solver SDKs and policy weights are distributed separately under their own terms.
+RoboEvolve is licensed under [Apache 2.0](LICENSE). See [NOTICE](NOTICE) for third-party terms. Assets, solver SDKs and policy weights have their own licenses.
