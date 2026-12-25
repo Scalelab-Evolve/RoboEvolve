@@ -1,0 +1,5 @@
+# Preview changes only the output resolution.
+sensor:
+  camera:
+    width: 640
+    height: 480

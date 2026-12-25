@@ -2,19 +2,18 @@
 from importlib import import_module
 import re
 
-from plugin.randomizer.scene_catalog import TASK_CATEGORIES
+from plugin.randomizer import scene_catalog
 
 _TASKS = {}
 _CATEGORIES = {}
 _TASK_PATH = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*")
-_SUPERMARKET_TASK = re.compile(r"supermarket\.([ABC]_[a-z][a-z0-9_]*)")
-_KITCHEN_TASK = re.compile(r"kitchen\.([ABC]_[a-z][a-z0-9_]*)")
-_LAB_TASK = re.compile(r"lab\.([ABC]_[a-z][a-z0-9_]*)")
+_BENCHMARK_TASK = re.compile(r"(?:supermarket|kitchen|lab)\.[ABC]_[a-z][a-z0-9_]*")
 
 
 def task(name, *, category):
-    if category not in TASK_CATEGORIES:
-        raise ValueError(f"Task category must be one of {TASK_CATEGORIES}")
+    if not scene_catalog.is_task_category(category):
+        raise ValueError(f"Invalid task category: {category!r}")
+
     def register(cls):
         if name in _TASKS and _TASKS[name] is not cls:
             raise ValueError(f"Task already registered: {name}")
@@ -24,36 +23,32 @@ def task(name, *, category):
     return register
 
 
-def _task_class(name):
-    supermarket = _SUPERMARKET_TASK.fullmatch(name) if isinstance(name, str) else None
-    kitchen = _KITCHEN_TASK.fullmatch(name) if isinstance(name, str) else None
-    laboratory = _LAB_TASK.fullmatch(name) if isinstance(name, str) else None
-    if supermarket:
-        module = f"task.supermarket.{supermarket[1]}"
-    elif kitchen:
-        module = f"task.kitchen.{kitchen[1]}"
-    elif laboratory:
-        module = f"task.lab.{laboratory[1]}"
-    elif isinstance(name, str) and _TASK_PATH.fullmatch(name):
-        module = f"task.{name}"
-    else:
+def _task_id(name):
+    if not isinstance(name, str) or not (_TASK_PATH.fullmatch(name) or _BENCHMARK_TASK.fullmatch(name)):
         raise ValueError("Use a lowercase module path or a supermarket, kitchen or lab A_, B_, or C_ task name")
     if name not in _TASKS:
+        resolved = scene_catalog.task_module(name)
+        module = f"task.{resolved}"
         try:
             import_module(module)
         except ModuleNotFoundError as exc:
             if exc.name == module or module.startswith(f"{exc.name}."):
                 raise ValueError(f"Unknown task: {name!r}") from exc
             raise
+        if resolved in _TASKS:
+            name = resolved
     if name not in _TASKS:
         raise ValueError(f"{module} does not declare @task({name!r})")
-    return _TASKS[name]
+    return name
+
+
+def _task_class(name):
+    return _TASKS[_task_id(name)]
 
 
 def task_category(name):
     """Return a registered task category, importing its module only when needed."""
-    _task_class(name)
-    return _CATEGORIES[name]
+    return _CATEGORIES[_task_id(name)]
 
 
 def load_task(name, **options):

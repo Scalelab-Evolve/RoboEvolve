@@ -25,6 +25,8 @@ _POSITION_FIELDS = {"pos_w": "pos", "contact_pos_w": "contact_pos"}
 class SensorManagerCfg:
     """Sensor registry behavior; sensor instances are declared by EnvBuilder."""
 
+    relax_camera_rotation: bool = False
+
 
 class SensorManager:
     """Bind Scene-owned sensors and expose their data on demand.

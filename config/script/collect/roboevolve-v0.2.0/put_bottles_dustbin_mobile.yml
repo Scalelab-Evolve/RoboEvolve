@@ -1,0 +1,50 @@
+defaults:
+  - defaults/newton.yml
+  - _self_
+
+task: mobile.put_bottles_dustbin_mobile
+seed: 1932502715
+
+planner_backend_options:
+  options:
+    warmup: false
+planner_batch_size: 1
+planner_timeout: 360
+
+task_options:
+  randomize: true
+  robot_name: aloha-agilex-mobile
+
+sensor:
+  camera:
+    third_view:
+      eye: [0.48, -0.89, 1.9]
+      target: [-0.3, 0.04, 0.65]
+
+data:
+  datasets:
+    frames:
+      keys:
+        - robot/robot/qpos
+        - robot/robot/target_qpos
+        - robot/robot/link/fl_link6/pose
+        - robot/robot/link/fr_link6/pose
+        - actor/table/pose
+        - actor/first_bottle/pose
+        - actor/second_bottle/pose
+        - actor/dustbin/pose
+        - robot/robot/chassis/pose
+        - robot/robot/chassis/velocity
+        - robot/robot/chassis/target_pose
+        - robot/robot/chassis/command
+        - sensor/*/rgb
+        - sensor/*/pos_w
+        - sensor/*/quat_w_world
+        - sensor/*/intrinsic_matrices
+      options:
+        video_order:
+          - sensor/head_camera/rgb
+          - sensor/left_camera/rgb
+          - sensor/right_camera/rgb
+          - sensor/third_view_camera/rgb
+        video_workers: 2

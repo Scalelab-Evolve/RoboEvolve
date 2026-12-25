@@ -230,6 +230,15 @@ class RobotManager:
             for robot in self._robots.values():
                 if robot.get_status() != "ready":
                     robot.initialize(sim, scene, num_envs=env_nums)
+                if positions := robot.cfg.metadata.get("initial_joint_positions"):
+                    qpos = robot.get_qpos().clone()
+                    indices = [robot.joint_names.index(name) for name in positions]
+                    qpos[:, indices] = qpos.new_tensor(list(positions.values()))
+                    # Root placement restores the native defaults after warm-up.
+                    robot._joint_field("default_joint_pos")[:, robot.storage.joint_ids[indices]] = qpos[:, indices]
+                    mask = torch.zeros_like(qpos, dtype=torch.bool)
+                    mask[:, indices] = True
+                    robot.set_qpos(qpos, mask=mask)
         except BaseException:
             for robot in created:
                 self._robots.pop(robot.name, None)
@@ -308,6 +317,12 @@ class RobotManager:
                 robot.chassis_controller.set_twist(target, mask)
             else:
                 robot.apply_group_target(group_name, target, mask, action_type=stream.action_type)
+                if group_name == "chassis" and stream.action_type is ActionType.POSE:
+                    rows = command.metadata.get("single_step_chassis_envs", ())
+                    if rows:
+                        controller = robot.chassis_controller
+                        indices = torch.as_tensor(rows, device=controller.target.device, dtype=torch.long)
+                        controller.single_step_pose[indices] |= mask[:, 0].to(indices.device)[indices]
 
     @staticmethod
     def _materialize_group(

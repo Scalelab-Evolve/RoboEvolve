@@ -1,0 +1,18 @@
+--- a/isaaclab_newton/assets/rigid_object/rigid_object.py
++++ b/isaaclab_newton/assets/rigid_object/rigid_object.py
+@@ -1074,6 +1074,7 @@
+             SimulationManager.get_model(),
+             path_expr_to_glob(root_prim_path_expr),
+             verbose=False,
++            allow_partial_layouts=True,
+         )
+
+         # container for data access
+--- a/isaaclab_newton/assets/articulation/articulation.py
++++ b/isaaclab_newton/assets/articulation/articulation.py
+@@ -3406,4 +3406,5 @@
+             re.compile(root_prim_path_expr),
+             verbose=False,
++            allow_partial_layouts=True,
+             exclude_joint_types=[JointType.FREE, JointType.FIXED],
+         )

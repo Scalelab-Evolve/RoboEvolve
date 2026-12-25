@@ -86,7 +86,7 @@ def trajectory(ctx, actor, target_qpos, contact_point_id, max_joint_step, max_po
 def follow_articulation_point(ctx, actor, contact_point_id, target_qpos, max_joint_step=math.radians(5),
                               max_position_step=.02, grasp_dis=0., gripper_pos=None,
                               grasp_mode='auto', already_grasped=True, local_motion=False, continuous=False,
-                              max_skipped_waypoints=-1):
+                              max_skipped_waypoints=-1, joint_limit_tolerance=1e-5):
     """Follow held-contact FK; continuous=True preplans the entire path before motion."""
     if type(continuous) is not bool:
         raise TypeError('continuous must be bool')
@@ -99,7 +99,8 @@ def follow_articulation_point(ctx, actor, contact_point_id, target_qpos, max_joi
                            gripper_pos=gripper_pos, contact_point_id=contact_point_id, grasp_mode=grasp_mode)
     contact = index_points(ctx.read(f'actor/{actor}/point/contact/env'), (slice(None, None, None), contact_point_id,))
     offset = torch.linalg.inv(Pose(contact).to_transformation_matrix()) @ Pose(ctx.tcp).to_transformation_matrix()
-    path = trajectory(ctx, actor, target_qpos, contact_point_id, max_joint_step, max_position_step)
+    path = trajectory(ctx, actor, target_qpos, contact_point_id, max_joint_step, max_position_step,
+                      joint_limit_tolerance=joint_limit_tolerance)
     if continuous:
         poses = torch.stack([Pose.from_matrix(Pose(point).to_transformation_matrix() @ offset)[:] for point in path], dim=1)
         # A rejected sequence executes no prefix. Recovery belongs to the caller;
@@ -150,7 +151,7 @@ def operate_joint(ctx, actor, *, grasp, contact_point_id, fraction, joint_index=
                   reference='lower', settle=0., max_joint_step=math.radians(5), max_position_step=.02,
                   fraction_step=None, max_regrasps=2, min_progress=.005,
                   slip_distance=.03, slip_angle=math.radians(20), retreat_distance=.04, max_segments=32,
-                  local_motion=False, continuous=False, max_skipped_waypoints=-1):
+                  local_motion=False, continuous=False, max_skipped_waypoints=-1, joint_limit_tolerance=1e-5):
     """Move to an absolute opening fraction; optional measured segments recover a lost grasp.
 
     Progress is normalized joint travel, slip distance is meters and slip angle
@@ -189,7 +190,7 @@ def operate_joint(ctx, actor, *, grasp, contact_point_id, fraction, joint_index=
         return (yield from _operate_joint_feedback(ctx, actor, grasp, contact_point_id, fraction,
             joint_index, reference, settle, max_joint_step, max_position_step, fraction_step,
             max_regrasps, min_progress, slip_distance, slip_angle, retreat_distance, max_segments,
-            local_motion, continuous, max_skipped_waypoints))
+            local_motion, continuous, max_skipped_waypoints, joint_limit_tolerance))
     yield from ctx.run('grasp_actor', actor=actor, **grasp)
     if settle:
         yield from ctx.command(Wait(seconds_steps(settle, ctx.dt)))
@@ -199,12 +200,13 @@ def operate_joint(ctx, actor, *, grasp, contact_point_id, fraction, joint_index=
     target[:, joint_index] = limits[:, 0]+span if reference == 'lower' else limits[:, 1]-span
     return (yield from ctx.run('follow_articulation_point', actor=actor, contact_point_id=contact_point_id,
                              target_qpos=target, max_joint_step=max_joint_step, max_position_step=max_position_step,
-                             local_motion=local_motion, continuous=continuous, max_skipped_waypoints=max_skipped_waypoints))
+                             local_motion=local_motion, continuous=continuous, max_skipped_waypoints=max_skipped_waypoints,
+                             joint_limit_tolerance=joint_limit_tolerance))
 
 
 def _operate_joint_feedback(ctx, actor, grasp, contact, goal, joint, reference, settle,
                             joint_step, position_step, step, max_regrasps, epsilon,
-                            slip_distance, slip_angle, retreat, max_segments, local_motion, continuous, max_skipped_waypoints):
+                            slip_distance, slip_angle, retreat, max_segments, local_motion, continuous, max_skipped_waypoints, joint_limit_tolerance):
     limits = ctx.read(f'actor/{actor}/qlimits')[0, joint]
     lo, hi = (float(value) for value in limits)
     if hi <= lo:
@@ -245,7 +247,8 @@ def _operate_joint_feedback(ctx, actor, grasp, contact, goal, joint, reference, 
             target[:, joint] = lo+(hi-lo)*target_fraction if reference == 'lower' else hi-(hi-lo)*target_fraction
             yield from ctx.run('follow_articulation_point', actor=actor, contact_point_id=contact,
                 target_qpos=target, max_joint_step=joint_step, max_position_step=position_step,
-                local_motion=local_motion, continuous=continuous, max_skipped_waypoints=max_skipped_waypoints)
+                local_motion=local_motion, continuous=continuous, max_skipped_waypoints=max_skipped_waypoints,
+                joint_limit_tolerance=joint_limit_tolerance)
             if settle:
                 yield from ctx.command(Wait(seconds_steps(settle, ctx.dt)))
             after = opening()

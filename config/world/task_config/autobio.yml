@@ -1,0 +1,32 @@
+# AutoBio fixtures use a fixed bench pose (xyz in metres, quaternion xyzw).
+tasks:
+  autobio_screw_loose:
+    default_hdr: &default_hdr background/3DGS/lighting/default.hdr
+    excluded_desks: [3FO3V8W5TQF5]
+    assets: []
+    required_surface_bounds:
+      - [-0.65, -0.33]
+      - [0.65, 0.35]
+    table_options: &bench
+      pose: [0.0, 0.0, 0.449, 0.0, 0.0, 0.0, 1.0]
+    scenes: &screw_scenes
+      lab1: &screw_desks
+        desks: [3FO4AYGVYYEB, 3FO4LU8V0W1T]
+      lab2: *screw_desks
+      lab3: *screw_desks
+      lab4: *screw_desks
+      lab5: *screw_desks
+
+  autobio_transfer_tube:
+    default_hdr: *default_hdr
+    assets: []
+    required_surface_bounds:
+      - [-0.65, -0.42]
+      - [0.65, 0.35]
+    table_options:
+      pose: [0.0, 0.0, 0.449, 0.0, 0.0, 0.0, 1.0]
+    scenes:
+      lab1: &tube_desks
+        desks: [3FO4AYGVYYEB]
+      lab2: *tube_desks
+      lab3: *tube_desks

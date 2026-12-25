@@ -1,4 +1,4 @@
-"""Runtime control plane; native scene types load only after Kit starts."""
+"""Runtime control plane; native scene types load only after the app starts."""
 from importlib import import_module
 import sys
 from roboevolve.scene.world_cfg import WorldCfg
@@ -12,6 +12,7 @@ _EXPORTS = {
 }
 _NATIVE_EXPORTS = ('BaseScene', 'EvolveSceneCfg', 'EnvBuilder', 'IsaacLabSceneCfgFactory',
                    'NativeWorldCfg', 'WorldFrame', 'WorldState')
+_active_scene_module = None
 
 
 def __getattr__(name):
@@ -27,11 +28,12 @@ def __getattr__(name):
             value = getattr(import_module(module_name), name)
             globals()[name] = value
             return value
-    raise AttributeError(f'{name!r} is unavailable; call load_native_types() after starting Kit for scene types')
+    raise AttributeError(f'{name!r} is unavailable; call load_native_types() after starting the application for scene types')
 
 
-def load_native_types(*, app=None):
-    """Publish Isaac-coupled types after the application has reached running state."""
+def load_native_types(*, app=None, scene_module=None):
+    """Publish scene types bound to the active Kit application."""
+    global _active_scene_module
     if app is None:
         try:
             from omni.kit.app import get_app
@@ -40,7 +42,9 @@ def load_native_types(*, app=None):
             raise RuntimeError('Isaac Sim must be running before loading native types.') from exc
     if app is None or not app.is_running():
         raise RuntimeError('Isaac Sim must be running before loading native types.')
-    module = import_module('roboevolve.scene.scene')
+    scene_module = scene_module or 'roboevolve.scene.scene'
+    module = import_module(scene_module)
+    _active_scene_module = module
     for name in _NATIVE_EXPORTS:
         globals()[name] = getattr(module, name)
     runtime = sys.modules.get(f'{__name__}.runtime')
@@ -50,4 +54,12 @@ def load_native_types(*, app=None):
     return module
 
 
-__all__ = [name for names in _EXPORTS.values() for name in names] + ['WorldCfg', 'load_native_types', 'ProcessRuntimeManager']
+def materialize_world_cfg(source):
+    """Materialize a declarative WorldCfg using the active scene backend."""
+    module = _active_scene_module if _active_scene_module is not None else import_module('roboevolve.scene.scene')
+    return module.materialize_world_cfg(source)
+
+
+__all__ = [name for names in _EXPORTS.values() for name in names] + [
+    'WorldCfg', 'load_native_types', 'materialize_world_cfg', 'ProcessRuntimeManager',
+]

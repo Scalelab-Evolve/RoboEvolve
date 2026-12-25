@@ -323,6 +323,9 @@ class ResourceManager:
         if not path.is_absolute():
             folder = {"hdr": "hdr", "3dgs": "3DGS/pointcloud", "usd": "usd"}[kind]
             root = (self.assets_root / "background" / folder).resolve()
+            # Calibrated HDRs ship with their scans, separately from standalone environments.
+            if kind == "hdr" and not (root / path).is_file():
+                root = (self.assets_root / "background/3DGS/lighting").resolve()
             path = (root / path).resolve()
             if not path.is_relative_to(root):
                 raise ValueError("Relative background paths must stay inside their asset directory.")

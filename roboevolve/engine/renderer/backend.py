@@ -13,6 +13,7 @@ class CameraCapture:
     render_data: Any
     camera_data: Any
     frame: Any
+    invalid_env_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

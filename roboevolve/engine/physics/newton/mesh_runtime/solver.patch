@@ -1,0 +1,1290 @@
+--- /dev/null
++++ b/newton/_src/solvers/mujoco/geometry.py
+@@ -0,0 +1,173 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
++# SPDX-License-Identifier: Apache-2.0
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++
++import numpy as np
++
++from ...geometry import GeoType, ShapeFlags
++from ...sim import Model
++from .collision_masks import (
++    NEWTON_COLLISION_MASK_MAX_SHAPE_COUNT,
++    CollisionGraphCompileResult,
++    compile_newton_collision_graph,
++)
++
++
++@dataclass(frozen=True)
++class ShapeLayout:
++    """Corresponding Newton shapes in the shared MuJoCo topology."""
++
++    representative_shapes: np.ndarray
++    """One existing Newton shape per slot, used to compile the template."""
++
++    world_shapes: np.ndarray
++    """Newton shape indices [world, slot], with -1 for absent meshes."""
++
++    body_indices: np.ndarray
++    """Template Newton body index per slot, with -1 for static shapes."""
++
++    colliders: np.ndarray
++    """Whether the shape in any world collides, per slot."""
++
++    @property
++    def has_missing_shapes(self) -> bool:
++        return bool(np.any(self.world_shapes < 0))
++
++    def select(self, slots: np.ndarray) -> ShapeLayout:
++        return ShapeLayout(
++            self.representative_shapes[slots],
++            self.world_shapes[:, slots],
++            self.body_indices[slots],
++            self.colliders[slots],
++        )
++
++
++def build_shape_layout(
++    model: Model,
++    *,
++    skip_visual_only_geoms: bool,
++    include_sites: bool,
++    required_shapes: set[int],
++    match_collision_flags: bool,
++) -> ShapeLayout:
++    """Match shapes by body and shared geom properties, padding only mesh slots.
++
++    Collision flags only need to match when native MuJoCo contacts use them, since
++    all worlds share each slot's contype and conaffinity.
++    """
++    worlds = model.shape_world.numpy()
++    bodies = model.shape_body.numpy()
++    types = model.shape_type.numpy()
++    flags = model.shape_flags.numpy()
++    body_count = model.body_count // model.world_count
++    local_bodies = bodies.copy()
++    local_bodies[bodies >= 0] %= body_count
++    attrs = model.mujoco
++    condim = attrs.condim.numpy() if hasattr(attrs, "condim") else np.full(model.shape_count, 3)
++    priority = (
++        attrs.geom_priority.numpy() if hasattr(attrs, "geom_priority") else np.zeros(model.shape_count, dtype=int)
++    )
++    mesh_types = (GeoType.MESH, GeoType.CONVEX_MESH)
++    sites = (flags & int(ShapeFlags.SITE)) != 0
++    colliders = (flags & int(ShapeFlags.COLLIDE_SHAPES)) != 0
++    slot_types = np.where(np.isin(types, mesh_types) & ~sites, int(GeoType.MESH), types)
++    columns = [local_bodies, slot_types, sites, condim, priority]
++    if match_collision_flags:
++        columns.append(colliders)
++    properties = np.column_stack(columns)
++    starts = model.shape_world_start.numpy()
++    counts = np.diff(starts[:-1])
++    matching_layout = np.all(counts == counts[0])
++    if matching_layout:
++        world_properties = properties[starts[0] : starts[-2]].reshape(model.world_count, counts[0], properties.shape[1])
++        matching_layout = np.all(world_properties == world_properties[:1])
++    if matching_layout:
++        representatives = np.flatnonzero(worlds <= 0).astype(np.int32)
++        mapping = np.tile(representatives, (model.world_count, 1))
++        mapping[:, worlds[representatives] == 0] += (starts[:-2] - starts[0])[:, None]
++    else:
++        # Convert in bulk to avoid NumPy scalar operations for every shape.
++        properties = properties.tolist()
++        ordinals = [{} for _ in range(model.world_count)]
++        slots = {}
++        for shape, world in enumerate(worlds.tolist()):
++            if world < 0:
++                slot_key = ("global", shape)
++            else:
++                key = tuple(properties[shape])
++                ordinal = ordinals[world].get(key, 0)
++                ordinals[world][key] = ordinal + 1
++                slot_key = (*key, ordinal)
++            slots.setdefault(slot_key, []).append((world, shape))
++        representatives = np.asarray([shapes[0][1] for shapes in slots.values()], dtype=np.int32)
++        mapping = np.full((model.world_count, len(slots)), -1, dtype=np.int32)
++        for column, shapes in enumerate(slots.values()):
++            for world, shape in shapes:
++                mapping[slice(None) if world < 0 else world, column] = shape
++
++    slot_colliders = np.any(colliders[mapping] & (mapping >= 0), axis=0)
++    keep = np.where(sites[representatives], include_sites, (not skip_visual_only_geoms) | slot_colliders)
++    if required_shapes:
++        keep |= np.isin(representatives, list(required_shapes))
++    representatives, mapping, slot_colliders = representatives[keep], mapping[:, keep], slot_colliders[keep]
++    for column in np.flatnonzero(np.any(mapping < 0, axis=0)):
++        shape = representatives[column]
++        pad_box = False
++        if types[shape] == GeoType.BOX and not sites[shape]:
++            peers = (local_bodies == local_bodies[shape]) & (types == GeoType.BOX) & ~sites & (worlds >= 0)
++            counts = np.bincount(worlds[peers], minlength=model.world_count)
++            pad_box = counts.min() != counts.max()
++        if (types[shape] not in mesh_types and not pad_box) or sites[shape]:
++            missing_world = int(np.flatnonzero(mapping[:, column] < 0)[0])
++            raise ValueError(
++                f"SolverMuJoCo shape types mismatch at position {column}: "
++                f"world {missing_world} has no matching shape for {model.shape_label[shape]!r}. "
++                "Only mesh and box geoms support differing counts; body, type, condim and priority must match for other shapes"
++                + (", as must collision flags with native MuJoCo contacts." if match_collision_flags else ".")
++            )
++    return ShapeLayout(representatives, mapping, local_bodies[representatives], slot_colliders)
++
++
++def compile_layout_collision_masks(model: Model, layout: ShapeLayout) -> CollisionGraphCompileResult:
++    """Map shared collision groups and cross-body exclusions into geom slots."""
++    count = len(layout.representative_shapes)
++    groups = model.shape_collision_group.numpy()
++    slot_groups = groups[layout.representative_shapes]
++    present = layout.world_shapes >= 0
++    if np.any(groups[layout.world_shapes[present]] != np.broadcast_to(slot_groups, present.shape)[present]):
++        raise ValueError("Native MuJoCo collision groups must match across corresponding geom slots.")
++
++    shape_to_slot = np.full(model.shape_count, -1, dtype=np.int32)
++    shape_to_slot[layout.world_shapes[present]] = np.broadcast_to(np.arange(count), present.shape)[present]
++    pairs = model.shape_collision_filter_pairs_array()
++    worlds = model.shape_world.numpy()[pairs]
++    pairs = pairs[(worlds[:, 0] == worlds[:, 1]) | np.any(worlds < 0, axis=1)]
++    excluded = shape_to_slot[pairs]
++    excluded = excluded[np.all(excluded >= 0, axis=1)]
++    # MuJoCo already suppresses same-body contacts, regardless of hull count.
++    excluded = excluded[layout.body_indices[excluded[:, 0]] != layout.body_indices[excluded[:, 1]]]
++    excluded = np.unique(np.sort(excluded, axis=1), axis=0)
++    if len(excluded):
++        for world, shapes in enumerate(layout.world_shapes):
++            pairs = shapes[excluded]
++            pairs = pairs[np.all(pairs >= 0, axis=1)]
++            if not np.all(model.shape_collision_filter_mask(pairs)):
++                raise ValueError(
++                    f"SolverMuJoCo collision filters differ in world {world}; "
++                    "native MuJoCo requires shared exclusions for corresponding geom slots."
++                )
++    result = compile_newton_collision_graph(
++        slot_groups,
++        excluded_pairs=excluded,
++        max_shape_count=NEWTON_COLLISION_MASK_MAX_SHAPE_COUNT if len(excluded) else None,
++        max_excluded_pair_count=None,
++    )
++    if not result.exact:
++        raise ValueError(
++            "The heterogeneous geom collision graph exceeds the MuJoCo mask compiler's capacity. "
++            "Simplify the collision filters or use use_mujoco_contacts=False."
++        )
++    return result
+--- a/newton/_src/solvers/mujoco/kernels.py
++++ b/newton/_src/solvers/mujoco/kernels.py
+@@ -2377,40 +2377,6 @@
+     jnt_pos[world, mjc_jnt] = child_xform.p
+
+
+-@wp.kernel(enable_backward=False)
+-def update_shape_mappings_kernel(
+-    geom_to_shape_idx: wp.array[wp.int32],
+-    geom_is_static: wp.array[bool],
+-    shape_range_len: int,
+-    first_env_shape_base: int,
+-    # output - MuJoCo[world, geom] -> Newton shape
+-    mjc_geom_to_newton_shape: wp.array2d[wp.int32],
+-):
+-    """
+-    Build the mapping from MuJoCo [world, geom] to Newton shape index.
+-    This is the primary mapping direction for the new unified design.
+-    """
+-    world, geom_idx = wp.tid()
+-    template_or_static_idx = geom_to_shape_idx[geom_idx]
+-    if template_or_static_idx < 0:
+-        return
+-
+-    # Check if this is a static shape using the precomputed mask
+-    # For static shapes, template_or_static_idx is the absolute Newton shape index
+-    # For non-static shapes, template_or_static_idx is 0-based offset from first env's first shape
+-    is_static = geom_is_static[geom_idx]
+-
+-    if is_static:
+-        # Static shape - use absolute index (same for all worlds)
+-        newton_shape_idx = template_or_static_idx
+-    else:
+-        # Non-static shape - compute the absolute Newton shape index for this world
+-        # template_or_static_idx is 0-based offset within first_group shapes
+-        newton_shape_idx = first_env_shape_base + template_or_static_idx + world * shape_range_len
+-
+-    mjc_geom_to_newton_shape[world, geom_idx] = newton_shape_idx
+-
+-
+ @wp.kernel
+ def update_model_properties_kernel(
+     # Newton model properties
+@@ -2432,6 +2398,11 @@
+     mjc_geom_to_newton_shape: wp.array2d[wp.int32],
+     geom_type: wp.array[int],
+     GEOM_TYPE_MESH: int,
++    GEOM_TYPE_SPHERE: int,
++    GEOM_TYPE_CAPSULE: int,
++    GEOM_TYPE_ELLIPSOID: int,
++    GEOM_TYPE_CYLINDER: int,
++    GEOM_TYPE_BOX: int,
+     geom_dataid: wp.array2d[int],
+     mesh_pos: wp.array[wp.vec3],
+     mesh_quat: wp.array[wp.quat],
+@@ -2454,15 +2425,16 @@
+     geom_solmix: wp.array2d[float],
+     geom_gap: wp.array2d[float],
+     geom_margin: wp.array2d[float],
++    geom_aabb: wp.array3d[wp.vec3f],
++    geom_rbound: wp.array2d[float],
+ ):
+     """Update MuJoCo geom properties from Newton shape properties.
+
+     Iterates over MuJoCo geoms [world, geom], looks up Newton shape index,
+     and copies shape properties to geom properties.
+
+-    Note: geom_rbound (collision radius) is not updated here. MuJoCo computes
+-    this internally based on the geometry, and Newton's shape_collision_radius
+-    is not compatible with MuJoCo's bounding sphere calculation.
++    Note: geom_aabb and geom_rbound are recomputed for primitive geoms only;
++    other geoms keep the bounds compiled by MuJoCo.
+
+     Note: geom_gap is forwarded from shape_gap (MuJoCo 3.9 semantics:
+     gap widens the detection envelope without affecting force generation).
+@@ -2512,8 +2484,31 @@
+     else:
+         geom_margin[world, geom_idx] = shape_margin[shape_idx]
+
+-    # update size
+-    geom_size[world, geom_idx] = shape_size[shape_idx]
++    size = shape_size[shape_idx]
++    gtype = geom_type[geom_idx]
++    # Per-world mesh bounds are compiled from the scaled vertices.
++    if gtype != GEOM_TYPE_MESH or geom_dataid.shape[0] == 1:
++        geom_size[world, geom_idx] = size
++    # Mirrors mj_setConst; TODO: use mujoco_warp.set_const(FIXED) once it computes bounds.
++    half = size
++    rbound = -1.0
++    if gtype == GEOM_TYPE_SPHERE:
++        half = wp.vec3f(size[0])
++        rbound = size[0]
++    elif gtype == GEOM_TYPE_CAPSULE:
++        half = wp.vec3f(size[0], size[0], size[0] + size[1])
++        rbound = size[0] + size[1]
++    elif gtype == GEOM_TYPE_CYLINDER:
++        half = wp.vec3f(size[0], size[0], size[1])
++        rbound = wp.sqrt(size[0] * size[0] + size[1] * size[1])
++    elif gtype == GEOM_TYPE_ELLIPSOID:
++        rbound = wp.max(wp.max(size[0], size[1]), size[2])
++    elif gtype == GEOM_TYPE_BOX:
++        rbound = wp.length(size)
++    if rbound >= 0.0:
++        geom_aabb[world, geom_idx, 0] = wp.vec3f(0.0)
++        geom_aabb[world, geom_idx, 1] = half
++        geom_rbound[world, geom_idx] = rbound
+
+     # update position and orientation
+
+@@ -2537,23 +2532,16 @@
+ def update_site_properties_kernel(
+     shape_transform: wp.array[wp.transform],
+     shape_scale: wp.array[wp.vec3],
+-    site_shape_index: wp.array[wp.int32],
+-    site_is_global: wp.array[bool],
+-    shapes_per_world: int,
+-    first_env_shape_base: int,
++    site_to_shape: wp.array2d[wp.int32],
+     site_pos: wp.array2d[wp.vec3],
+     site_quat: wp.array2d[wp.quat],
+     site_size: wp.array[wp.vec3],
+ ):
+     """Update MuJoCo site poses and sizes from Newton shape properties."""
+     world, site = wp.tid()
+-    template_or_global_shape = site_shape_index[site]
+-    if template_or_global_shape < 0:
+-        return
+-
+-    shape = template_or_global_shape
+-    if not site_is_global[site]:
+-        shape = first_env_shape_base + template_or_global_shape + world * shapes_per_world
++    shape = site_to_shape[world, site]
++    if shape < 0:
++        return
+
+     tf = shape_transform[shape]
+     site_pos[world, site] = tf.p
+--- a/newton/_src/solvers/mujoco/solver_mujoco.py
++++ b/newton/_src/solvers/mujoco/solver_mujoco.py
+@@ -11,6 +11,7 @@
+ import warnings
+ from collections.abc import Iterable
+ from contextlib import contextmanager
++from dataclasses import fields
+ from enum import IntEnum
+ from typing import TYPE_CHECKING, Any
+
+@@ -60,6 +61,7 @@
+ from .enums import EqType as _EqType
+ from .enums import _ActuatorBiasType, _ActuatorDynamicsType, _ActuatorGainType
+ from .equality import MJC_OBJ_BODY, MjcEqualityTargetKind, _register_equality_constraint_attributes
++from .geometry import build_shape_layout, compile_layout_collision_masks
+ from .kernels import (
+     _snapshot_nacon_count,
+     apply_mjc_body_f_kernel,
+@@ -108,7 +110,6 @@
+     update_mocap_transforms_kernel,
+     update_model_properties_kernel,
+     update_pair_properties_kernel,
+-    update_shape_mappings_kernel,
+     update_site_properties_kernel,
+     update_solver_options_kernel,
+     update_tendon_properties_kernel,
+@@ -266,8 +267,8 @@
+     return max(1, constraint_records, hessian_records, tendon_records)
+
+
+-def _mesh_scale_key(mesh: Mesh, scale: np.ndarray) -> tuple[int, tuple[float, float, float]]:
+-    return id(mesh), tuple(float(s) for s in scale)
++def _mesh_scale_key(mesh: Mesh, scale: np.ndarray) -> tuple[int, tuple[float, float, float], int]:
++    return hash(mesh), tuple(float(s) for s in scale), mesh.maxhullvert
+
+
+ def _mujoco_mesh_vertices_are_planar(
+@@ -3853,9 +3854,7 @@
+         """Mapping from MuJoCo [world, body] to Newton body index. Shape [nworld, nbody], dtype int32."""
+         self.mjc_geom_to_newton_shape: wp.array2d[wp.int32] | None = None
+         """Mapping from MuJoCo [world, geom] to Newton shape index. Shape [nworld, ngeom], dtype int32."""
+-        # Template-relative for per-world sites and absolute for global sites.
+-        self._mjc_site_shape_index: wp.array[wp.int32] | None = None
+-        self._mjc_site_is_global: wp.array[bool] | None = None
++        self._mjc_site_to_newton_shape: wp.array2d[wp.int32] | None = None
+         self.mjc_jnt_to_newton_jnt: wp.array2d[wp.int32] | None = None
+         """Mapping from MuJoCo [world, joint] to Newton joint index. Shape [nworld, njnt], dtype int32."""
+         self.mjc_jnt_to_newton_dof: wp.array2d[wp.int32] | None = None
+@@ -3937,12 +3936,6 @@
+
+         # --- Helper arrays for actuator types ---
+
+-        # --- Internal state for mapping creation ---
+-        self._shapes_per_world: int = 0
+-        """Number of shapes per world (for computing Newton shape indices from template)."""
+-        self._first_env_shape_base: int = 0
+-        """Base shape index for the first environment."""
+-
+         # --- Internal state for connect constraint anchor computation ---
+         self.has_connect_constraints: bool = False
+         """Whether the model contains any CONNECT equality constraints."""
+@@ -3966,6 +3959,7 @@
+         self._viewer = None
+         """Instance of the MuJoCo viewer for debugging."""
+
++        self._compiled_mesh_shape_indices = np.empty(0, dtype=np.int32)
+         self._use_mujoco_contacts = use_mujoco_contacts
+         """Whether MuJoCo handles collision detection.
+
+@@ -4800,6 +4794,7 @@
+             need_const_0 = True
+             need_length_range = True
+         if flags & ModelFlags.SHAPE_PROPERTIES:
++            self._validate_compiled_mesh_scales()
+             self._update_geom_properties()
+             self._update_site_properties()
+             self._update_pair_properties()
+@@ -6050,9 +6045,6 @@
+             selected_constraints = np.arange(model.mujoco.equality_constraint_count, dtype=np.int32)
+             selected_mimic_constraints = np.arange(model.constraint_mimic_count, dtype=np.int32)
+
+-        # get the shapes for the first environment
+-        first_env_shapes = np.where(shape_world == first_world)[0]
+-
+         # Classify joints outside articulations as standalone roots or loop closures.
+         joints_unassigned = selected_joints[joint_articulation[selected_joints] == -1]
+         joints_articulated = selected_joints[joint_articulation[selected_joints] >= 0]
+@@ -6158,57 +6150,6 @@
+         else:
+             self._total_loop_joint_coords = loop_coord_count
+             self._total_loop_joint_dofs = loop_dof_count
+-
+-        # find graph coloring of collision filter pairs
+-        # filter out shapes that are not colliding with anything
+-        colliding_shapes = selected_shapes[shape_flags[selected_shapes] & ShapeFlags.COLLIDE_SHAPES != 0]
+-
+-        # number of shapes we are instantiating in MuJoCo (which will be replicated for the number of envs)
+-        colliding_shapes_per_world = len(colliding_shapes)
+-
+-        # filter out non-colliding bodies using excludes
+-        body_filters = self._find_body_collision_filter_pairs(
+-            model,
+-            selected_bodies,
+-            colliding_shapes,
+-        )
+-
+-        # Reuse the original masks only when all shapes came from the same
+-        # add_mjcf() call and the masks already enforce every Newton filter.
+-        # Otherwise generate new masks from Newton's final allowed shape pairs.
+-        use_preserved_collision_masks = (
+-            shape_mjc_contype is not None
+-            and shape_mjc_conaffinity is not None
+-            and shape_mjc_collision_mask_domain is not None
+-            and np.all(shape_mjc_contype[colliding_shapes] != MUJOCO_COLLISION_MASK_UNSET)
+-            and np.all(shape_mjc_conaffinity[colliding_shapes] != MUJOCO_COLLISION_MASK_UNSET)
+-            and np.all(shape_mjc_collision_mask_domain[colliding_shapes] != MUJOCO_COLLISION_MASK_DOMAIN_UNSET)
+-            and np.unique(shape_mjc_collision_mask_domain[colliding_shapes]).shape[0] <= 1
+-            and self._preserved_masks_cover_collision_filters(
+-                model,
+-                colliding_shapes,
+-                shape_mjc_contype,
+-                shape_mjc_conaffinity,
+-                body_filters,
+-            )
+-        )
+-        compiled_collision_type = None
+-        compiled_collision_affinity = None
+-        shape_color = None
+-        if not use_preserved_collision_masks:
+-            compiled_masks = self._compile_newton_collision_masks(model, colliding_shapes)
+-            if compiled_masks.exact:
+-                compiled_collision_type = np.zeros(model.shape_count, dtype=np.uint32)
+-                compiled_collision_affinity = np.zeros(model.shape_count, dtype=np.uint32)
+-                compiled_collision_type[colliding_shapes] = compiled_masks.collision_type
+-                compiled_collision_affinity[colliding_shapes] = compiled_masks.collision_affinity
+-            else:
+-                shape_color = self._color_collision_shapes(
+-                    model,
+-                    colliding_shapes,
+-                    visualize_graph=False,
+-                    shape_labels=model.shape_label,
+-                )
+
+         selected_shapes_set = set(selected_shapes)
+         mujoco_attrs = getattr(model, "mujoco", None)
+@@ -6310,11 +6251,192 @@
+                         actuator_required_shapes.add(site_shape_by_label[label])
+
+         required_shapes = tendon_required_shapes | actuator_required_shapes | mujoco_pair_contact_shapes
+-        mesh_export_cache: dict[tuple[int, tuple[float, float, float]], tuple[np.ndarray, np.ndarray, int, bool]] = {}
++        shape_layout = None
++        shape_world_mapping = {}
++        export_body_shapes = model.body_shapes
++        heterogeneous_geoms = False
++        padded_shapes = False
++        padded_boxes = set()
++        if separate_worlds and model.world_count > 1:
++            shape_layout = build_shape_layout(
++                model,
++                skip_visual_only_geoms=skip_visual_only_geoms,
++                include_sites=include_sites,
++                required_shapes=required_shapes,
++                match_collision_flags=self._use_mujoco_contacts and not disable_contacts,
++            )
++            selected_shapes = shape_layout.representative_shapes
++            # Newton contacts in any world reach MuJoCo through the slot's geom.
++            shape_flags = shape_flags.copy()
++            shape_flags[selected_shapes[shape_layout.colliders]] |= int(ShapeFlags.COLLIDE_SHAPES)
++            padded_shapes = shape_layout.has_missing_shapes
++            # A missing primitive cannot be disabled through a mesh data ID.
++            # Export only unpaired boxes as exact 8-vertex convex hulls.
++            box_slots = np.any(shape_layout.world_shapes < 0, axis=0) & (shape_type[selected_shapes] == GeoType.BOX)
++            box_rows = shape_layout.world_shapes[:, box_slots]
++            padded_boxes = set(box_rows[box_rows >= 0].tolist())
++            heterogeneous_geoms = padded_shapes
++            if not padded_shapes:
++                mesh_columns = np.isin(shape_type[selected_shapes], (GeoType.MESH, GeoType.CONVEX_MESH))
++                for shapes in shape_layout.world_shapes[:, mesh_columns].T:
++                    source = model.shape_source[shapes[0]]
++                    if all(model.shape_source[shape] is source for shape in shapes) and np.all(
++                        shape_size[shapes] == shape_size[shapes[0]]
++                    ):
++                        continue
++                    keys = {_mesh_scale_key(model.shape_source[shape], shape_size[shape]) for shape in shapes}
++                    if len(keys) > 1:
++                        heterogeneous_geoms = True
++                        break
++            if heterogeneous_geoms and self.use_mujoco_cpu:
++                raise ValueError("Per-world mesh assets with separate_worlds=True require use_mujoco_cpu=False.")
++            if padded_shapes and pair_count:
++                raise ValueError("Differing mesh counts with explicit MuJoCo contact pairs are not supported.")
++            selected_shapes_set = set(selected_shapes)
++            shape_world_mapping = dict(zip(selected_shapes, shape_layout.world_shapes.T, strict=True))
++            # Template pairs also bind the corresponding shapes in every other world.
++            mujoco_pair_contact_shapes = {
++                int(world_shape)
++                for shape in mujoco_pair_contact_shapes
++                for world_shape in shape_world_mapping.get(shape, (shape,))
++                if world_shape >= 0
++            }
++            export_body_shapes = {}
++            for shape, body in zip(selected_shapes, shape_layout.body_indices, strict=True):
++                export_body_shapes.setdefault(int(body), []).append(int(shape))
++
++        # find graph coloring of collision filter pairs
++        # filter out shapes that are not colliding with anything
++        collision_slots = np.flatnonzero(shape_flags[selected_shapes] & ShapeFlags.COLLIDE_SHAPES)
++        colliding_shapes = selected_shapes[collision_slots]
++
++        # number of shapes we are instantiating in MuJoCo (which will be replicated for the number of envs)
++        colliding_shapes_per_world = len(colliding_shapes)
++
++        # filter out non-colliding bodies using excludes
++        body_filters = (
++            []
++            if heterogeneous_geoms
++            else self._find_body_collision_filter_pairs(
++                model,
++                selected_bodies,
++                colliding_shapes,
++            )
++        )
++
++        # Reuse the original masks only when all shapes came from the same
++        # add_mjcf() call and the masks already enforce every Newton filter.
++        # Otherwise generate new masks from Newton's final allowed shape pairs.
++        use_preserved_collision_masks = (
++            not heterogeneous_geoms
++            and shape_mjc_contype is not None
++            and shape_mjc_conaffinity is not None
++            and shape_mjc_collision_mask_domain is not None
++            and np.all(shape_mjc_contype[colliding_shapes] != MUJOCO_COLLISION_MASK_UNSET)
++            and np.all(shape_mjc_conaffinity[colliding_shapes] != MUJOCO_COLLISION_MASK_UNSET)
++            and np.all(shape_mjc_collision_mask_domain[colliding_shapes] != MUJOCO_COLLISION_MASK_DOMAIN_UNSET)
++            and np.unique(shape_mjc_collision_mask_domain[colliding_shapes]).shape[0] <= 1
++            and self._preserved_masks_cover_collision_filters(
++                model,
++                colliding_shapes,
++                shape_mjc_contype,
++                shape_mjc_conaffinity,
++                body_filters,
++            )
++        )
++        compiled_masks = None
++        compiled_collision_type = None
++        compiled_collision_affinity = None
++        shape_color = None
++        if heterogeneous_geoms:
++            if self._use_mujoco_contacts and not disable_contacts:
++                compiled_masks = compile_layout_collision_masks(model, shape_layout.select(collision_slots))
++            else:
++                compiled_collision_type = np.ones(model.shape_count, dtype=np.uint32)
++                compiled_collision_affinity = np.ones(model.shape_count, dtype=np.uint32)
++        elif not use_preserved_collision_masks:
++            compiled_masks = self._compile_newton_collision_masks(model, colliding_shapes)
++        if compiled_masks is not None:
++            if compiled_masks.exact:
++                compiled_collision_type = np.zeros(model.shape_count, dtype=np.uint32)
++                compiled_collision_affinity = np.zeros(model.shape_count, dtype=np.uint32)
++                compiled_collision_type[colliding_shapes] = compiled_masks.collision_type
++                compiled_collision_affinity[colliding_shapes] = compiled_masks.collision_affinity
++            else:
++                shape_color = self._color_collision_shapes(
++                    model,
++                    colliding_shapes,
++                    visualize_graph=False,
++                    shape_labels=model.shape_label,
++                )
++
++        mesh_export_cache = {}
++        mesh_assets = {}
++        shape_mesh_names = {}
++
++        def register_mesh_asset(name: str, vertices: np.ndarray, indices: np.ndarray, maxhullvert: int) -> None:
++            params = {
++                "name": name,
++                "uservert": vertices.flatten(),
++                "userface": indices.flatten(),
++                "maxhullvert": maxhullvert,
++                "inertia": mujoco.mjtMeshInertia.mjMESH_INERTIA_SHELL,
++            }
++            spec.add_mesh(**params)
++            mesh_assets[name] = params
++
++        unit_box = Mesh.create_box(1.0, 1.0, 1.0, compute_inertia=False) if padded_boxes else None
++
++        def add_mesh_asset(shape):
++            mesh_src = unit_box if shape in padded_boxes else model.shape_source[shape]
++            size = shape_size[shape]
++            key = _mesh_scale_key(mesh_src, size)
++            mesh_export = mesh_export_cache.get(key)
++            if mesh_export is None:
++                vertices = mesh_src.vertices * size
++                indices = mesh_src.indices.flatten()
++                maxhullvert = mesh_src.maxhullvert
++                extent_axis = vertices.max(axis=0) - vertices.min(axis=0)
++                is_planar = _mujoco_mesh_vertices_are_planar(vertices, extent_axis)
++                if is_planar:
++                    vertices, indices, maxhullvert = _make_nonplanar_mujoco_mesh(
++                        vertices, indices, maxhullvert, extent_axis
++                    )
++                name = f"newton_mesh_{len(mesh_assets)}"
++                register_mesh_asset(name, vertices, indices, maxhullvert)
++                mesh_export = (name, is_planar)
++                mesh_export_cache[key] = mesh_export
++            name, is_planar = mesh_export
++            uses_mujoco_contacts = (
++                bool(shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES)
++                and (
++                    (
++                        use_preserved_collision_masks
++                        and bool(int(shape_mjc_contype[shape]) | int(shape_mjc_conaffinity[shape]))
++                    )
++                    or (not use_preserved_collision_masks and int(shape_collision_group[shape]) != 0)
++                )
++            ) or shape in mujoco_pair_contact_shapes
++            if is_planar and self._use_mujoco_contacts and not disable_contacts and uses_mujoco_contacts:
++                raise ValueError(
++                    f"MuJoCo contact generation does not support planar mesh collider "
++                    f"{model.shape_label[shape]!r} (shape {shape}). Use use_mujoco_contacts=False so "
++                    "Newton's collision pipeline handles this mesh, or replace it with a plane/box/thick mesh."
++                )
++            shape_mesh_names[shape] = name
++            return name
++
++        if heterogeneous_geoms:
++            for shape in np.unique(shape_layout.world_shapes[shape_layout.world_shapes >= 0]):
++                if (
++                    (shape_type[shape] in (GeoType.MESH, GeoType.CONVEX_MESH) or shape in padded_boxes)
++                    and not shape_flags[shape] & ShapeFlags.SITE
++                ):
++                    add_mesh_asset(int(shape))
+
+         def add_geoms(newton_body_id: int):
+             body = mj_bodies[body_mapping[newton_body_id]]
+-            shapes = model.body_shapes.get(newton_body_id)
++            shapes = export_body_shapes.get(newton_body_id)
+             if not shapes:
+                 return
+             for shape in shapes:
+@@ -6327,7 +6449,7 @@
+                 if skip_visual_only_geoms and not is_site and not (shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES):
+                     if shape not in required_shapes:
+                         continue
+-                stype = shape_type[shape]
++                stype = GeoType.MESH if shape in padded_boxes else shape_type[shape]
+                 name = f"{model.shape_label[shape]}_{shape}"
+
+                 if is_site:
+@@ -6407,52 +6529,7 @@
+                         tf.q,
+                     )
+                 elif stype == GeoType.MESH or stype == GeoType.CONVEX_MESH:
+-                    mesh_src = model.shape_source[shape]
+-                    size = shape_size[shape]
+-                    key = _mesh_scale_key(mesh_src, size)
+-                    mesh_export = mesh_export_cache.get(key)
+-                    if mesh_export is None:
+-                        vertices = mesh_src.vertices * size
+-                        indices = mesh_src.indices.flatten()
+-                        maxhullvert = mesh_src.maxhullvert
+-                        extent_axis = vertices.max(axis=0) - vertices.min(axis=0)
+-                        is_planar = _mujoco_mesh_vertices_are_planar(vertices, extent_axis)
+-                        if is_planar:
+-                            # MuJoCo compiles every mesh geom through its convex-hull path,
+-                            # which rejects lower-dimensional vertex clouds. When Newton
+-                            # supplies contacts, the MuJoCo mesh only needs to compile and
+-                            # keep a stable geom id, so add a tiny referenced off-plane
+-                            # vertex to the exported asset.
+-                            vertices, indices, maxhullvert = _make_nonplanar_mujoco_mesh(
+-                                vertices, indices, maxhullvert, extent_axis
+-                            )
+-                        mesh_export = (vertices, indices, maxhullvert, is_planar)
+-                        mesh_export_cache[key] = mesh_export
+-
+-                    vertices, indices, maxhullvert, is_planar = mesh_export
+-                    uses_mujoco_contacts = (
+-                        bool(shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES)
+-                        and (
+-                            (
+-                                use_preserved_collision_masks
+-                                and bool(int(shape_mjc_contype[shape]) | int(shape_mjc_conaffinity[shape]))
+-                            )
+-                            or (not use_preserved_collision_masks and int(shape_collision_group[shape]) != 0)
+-                        )
+-                    ) or shape in mujoco_pair_contact_shapes
+-                    if is_planar and self._use_mujoco_contacts and not disable_contacts and uses_mujoco_contacts:
+-                        raise ValueError(
+-                            f"MuJoCo contact generation does not support planar mesh collider "
+-                            f"{model.shape_label[shape]!r} (shape {shape}). Use use_mujoco_contacts=False so "
+-                            "Newton's collision pipeline handles this mesh, or replace it with a plane/box/thick mesh."
+-                        )
+-                    spec.add_mesh(
+-                        name=name,
+-                        uservert=vertices.flatten(),
+-                        userface=indices.flatten(),
+-                        maxhullvert=maxhullvert,
+-                    )
+-                    geom_params["meshname"] = name
++                    geom_params["meshname"] = add_mesh_asset(shape)
+                 geom_params["pos"] = tf.p
+                 geom_params["quat"] = quat_to_mjc(tf.q)
+                 size = shape_size[shape]
+@@ -6477,12 +6554,12 @@
+                 elif use_preserved_collision_masks:
+                     geom_params["contype"] = mujoco_mask_to_signed(int(shape_mjc_contype[shape]))
+                     geom_params["conaffinity"] = mujoco_mask_to_signed(int(shape_mjc_conaffinity[shape]))
++                elif compiled_collision_type is not None and compiled_collision_affinity is not None:
++                    geom_params["contype"] = mujoco_mask_to_signed(int(compiled_collision_type[shape]))
++                    geom_params["conaffinity"] = mujoco_mask_to_signed(int(compiled_collision_affinity[shape]))
+                 elif shape_collision_group[shape] == 0:
+                     geom_params["contype"] = 0
+                     geom_params["conaffinity"] = 0
+-                elif compiled_collision_type is not None and compiled_collision_affinity is not None:
+-                    geom_params["contype"] = mujoco_mask_to_signed(int(compiled_collision_type[shape]))
+-                    geom_params["conaffinity"] = mujoco_mask_to_signed(int(compiled_collision_affinity[shape]))
+                 else:
+                     color = shape_color[shape]
+                     contype, conaffinity = self._collision_color_masks(int(color))
+@@ -7544,63 +7621,30 @@
+
+             # --- Create unified mappings: MuJoCo[world, entity] -> Newton[entity] ---
+
+-            # Build geom -> shape mapping
+-            # geom_to_shape_idx maps from MuJoCo geom index to absolute Newton shape index.
+-            # Convert non-static shapes to template-relative indices for the kernel.
+-            geom_to_shape_idx_np = np.full((self.mj_model.ngeom,), -1, dtype=np.int32)
+-
+-            # Find the minimum shape index for the first non-static group to use as the base
+-            first_env_shape_base = int(np.min(first_env_shapes)) if len(first_env_shapes) > 0 else 0
+-
+-            # Store for lazy inverse creation
+-            self._shapes_per_world = len(first_env_shapes)
+-            self._first_env_shape_base = first_env_shape_base
+-
+-            # Per-geom static mask (True if static, False otherwise)
+-            geom_is_static_np = np.zeros((self.mj_model.ngeom,), dtype=bool)
+-
+-            for geom_idx, abs_shape_idx in geom_to_shape_idx.items():
+-                if shape_world[abs_shape_idx] < 0:
+-                    # Static shape - use absolute index and mark mask
+-                    geom_to_shape_idx_np[geom_idx] = abs_shape_idx
+-                    geom_is_static_np[geom_idx] = True
+-                else:
+-                    # Non-static shape - convert to template-relative offset from first env base
+-                    geom_to_shape_idx_np[geom_idx] = abs_shape_idx - first_env_shape_base
+-
+-            geom_to_shape_idx_wp = wp.array(geom_to_shape_idx_np, dtype=wp.int32)
+-            geom_is_static_wp = wp.array(geom_is_static_np, dtype=bool)
+-
+-            # Create mjc_geom_to_newton_shape: MuJoCo[world, geom] -> Newton shape
+-            self.mjc_geom_to_newton_shape = wp.full((nworld, self.mj_model.ngeom), -1, dtype=wp.int32)
+-
+-            if self.mjw_model.geom_pos.size:
+-                wp.launch(
+-                    update_shape_mappings_kernel,
+-                    dim=(nworld, self.mj_model.ngeom),
+-                    inputs=[
+-                        geom_to_shape_idx_wp,
+-                        geom_is_static_wp,
+-                        self._shapes_per_world,
+-                        first_env_shape_base,
+-                    ],
+-                    outputs=[
+-                        self.mjc_geom_to_newton_shape,
+-                    ],
+-                    device=model.device,
++            def entity_shape_mapping(index_to_shape, count):
++                mapping = np.full((nworld, count), -1, dtype=np.int32)
++                for index, shape in index_to_shape.items():
++                    if shape_layout is None:
++                        mapping[:, index] = shape
++                    else:
++                        mapping[:, index] = shape_world_mapping[shape]
++                return mapping
++
++            geom_shape_mapping = entity_shape_mapping(geom_to_shape_idx, self.mj_model.ngeom)
++            self.mjc_geom_to_newton_shape = wp.array(geom_shape_mapping, dtype=wp.int32)
++            self._mjc_site_to_newton_shape = wp.array(
++                entity_shape_mapping(site_to_shape_idx, self.mj_model.nsite), dtype=wp.int32
++            )
++            if heterogeneous_geoms:
++                self._initialize_mesh_assets(spec, mesh_assets, shape_mesh_names, geom_shape_mapping)
++
++            converted = geom_shape_mapping[geom_shape_mapping >= 0]
++            pinned = heterogeneous_geoms and self._use_mujoco_contacts and not disable_contacts
++            if pinned:
++                self._compiled_mesh_shape_indices = np.unique(
++                    converted[np.isin(converted, list(shape_mesh_names))]
+                 )
+-
+-            site_to_shape_idx_np = np.full((self.mj_model.nsite,), -1, dtype=np.int32)
+-            site_is_global_np = np.zeros((self.mj_model.nsite,), dtype=bool)
+-            for site_idx, abs_shape_idx in site_to_shape_idx.items():
+-                if shape_world[abs_shape_idx] < 0:
+-                    site_to_shape_idx_np[site_idx] = abs_shape_idx
+-                    site_is_global_np[site_idx] = True
+-                else:
+-                    site_to_shape_idx_np[site_idx] = abs_shape_idx - first_env_shape_base
+-
+-            self._mjc_site_shape_index = wp.array(site_to_shape_idx_np, dtype=wp.int32)
+-            self._mjc_site_is_global = wp.array(site_is_global_np, dtype=bool)
++                self._compiled_mesh_shape_scales = shape_size[self._compiled_mesh_shape_indices].copy()
+
+             # Create mjc_body_to_newton: MuJoCo[world, body] -> Newton body
+             # body_mapping is {newton_body_id: mjc_body_id}, we need to invert it
+@@ -7974,6 +8018,90 @@
+         initial_jacobian = self.mj_data.efc_J.reshape((-1, self.mj_model.nv))[: self.mj_data.nefc]
+         return int(np.count_nonzero(initial_jacobian))
+
++    def _initialize_mesh_assets(self, spec, assets, shape_mesh_names, geom_shapes):
++        """Install complete mesh collision data and per-world compiled bounds."""
++        if not shape_mesh_names:
++            return
++        mujoco = self._mujoco
++        source = self.mj_model
++        source_geoms = {
++            int(mesh): geom
++            for geom, mesh in enumerate(source.geom_dataid)
++            if source.geom_type[geom] == mujoco.mjtGeom.mjGEOM_MESH
++        }
++        if len(source_geoms) != source.nmesh:
++            # MuJoCo omits hull graphs and polygons for unreferenced assets.
++            catalog = mujoco.MjSpec()
++            for mesh in spec.meshes:
++                catalog.add_mesh(**assets[mesh.name])
++                catalog.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=mesh.name)
++            source = catalog.compile()
++            source_geoms = {int(mesh): geom for geom, mesh in enumerate(source.geom_dataid)}
++            for field in fields(self.mjw_model):
++                if field.name.startswith(("mesh_", "nmesh")) or field.name == "npolygonmax":
++                    value = getattr(source, field.name)
++                    current = getattr(self.mjw_model, field.name)
++                    if isinstance(current, wp.array):
++                        value = wp.array(value, dtype=current.dtype, device=self.model.device)
++                    setattr(self.mjw_model, field.name, value)
++
++        mesh_ids = {name: mujoco.mj_name2id(source, mujoco.mjtObj.mjOBJ_MESH, name) for name in assets}
++        # Both compiles retain registration order, including meshes used by cones.
++        for name, mesh_id in mesh_ids.items():
++            if mesh_id != mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_MESH, name):
++                raise RuntimeError("MuJoCo mesh asset ordering changed during catalog compilation.")
++        dataid = np.tile(self.mj_model.geom_dataid, (geom_shapes.shape[0], 1))
++        size = np.tile(self.mj_model.geom_size, (geom_shapes.shape[0], 1, 1))
++        aabb = np.tile(self.mj_model.geom_aabb.reshape(-1, 2, 3), (geom_shapes.shape[0], 1, 1, 1))
++        rbound = np.tile(self.mj_model.geom_rbound, (geom_shapes.shape[0], 1))
++        # The final entry maps absent shapes (-1) to no mesh.
++        shape_mesh_ids = np.full(self.model.shape_count + 1, -1, dtype=np.int32)
++        for shape, name in shape_mesh_names.items():
++            shape_mesh_ids[shape] = mesh_ids[name]
++        mapped_mesh_ids = shape_mesh_ids[geom_shapes]
++        mesh_mask = mapped_mesh_ids >= 0
++        mesh_geoms = np.asarray([source_geoms[mesh] for mesh in range(source.nmesh)])
++        source_geom = mesh_geoms[mapped_mesh_ids[mesh_mask]]
++        dataid[mesh_mask] = mapped_mesh_ids[mesh_mask]
++        size[mesh_mask] = source.geom_size[source_geom]
++        aabb[mesh_mask] = source.geom_aabb[source_geom].reshape(-1, 2, 3)
++        rbound[mesh_mask] = source.geom_rbound[source_geom]
++
++        missing = geom_shapes < 0
++        dataid[missing] = -1
++        size[missing] = 0.0
++        aabb[missing] = 0.0
++        rbound[missing] = 0.0
++        if np.all(dataid == dataid[:1]):
++            dataid = dataid[:1]
++        self.mjw_model.geom_dataid = wp.array(dataid, dtype=wp.int32, device=self.model.device)
++        self.mjw_model.geom_size = wp.array(size, dtype=wp.vec3, device=self.model.device)
++        self.mjw_model.geom_aabb = wp.array(aabb, dtype=wp.vec3, device=self.model.device)
++        self.mjw_model.geom_rbound = wp.array(rbound, dtype=float, device=self.model.device)
++
++
++    def _validate_compiled_mesh_scales(self) -> None:
++        """Reject resizing compiled mesh assets, including tessellated cones, outside capture."""
++        if not self._compiled_mesh_shape_indices.size:
++            return
++
++        # Host validation cannot be captured. Eager notifications still reject
++        # resizing; callers must preserve mesh scales throughout graph replay.
++        if self.model.device.is_capturing:
++            return
++
++        current = self.model.shape_scale.numpy()[self._compiled_mesh_shape_indices]
++        changed = np.any(current != self._compiled_mesh_shape_scales, axis=1)
++        if np.any(changed):
++            changed_labels = [self.model.shape_label[i] for i in self._compiled_mesh_shape_indices[changed][:5]]
++            if np.count_nonzero(changed) > len(changed_labels):
++                changed_labels.append("...")
++            raise ValueError(
++                "SolverMuJoCo does not support changing shape_scale for mesh or cone shapes after construction. "
++                f"Recreate the solver after resizing. Shapes: {changed_labels}."
++            )
++
++
+     def _expand_model_fields(self, mj_model: MjWarpModel, nworld: int):
+         if nworld == 1:
+             return
+@@ -8009,6 +8137,7 @@
+             "geom_solref",
+             "geom_solimp",
+             "geom_size",
++            "geom_aabb",
+             "geom_rbound",
+             "geom_pos",
+             "geom_quat",
+@@ -8081,6 +8210,8 @@
+         }
+
+         def tile(x: wp.array):
++            if x.shape[0] == nworld:
++                return x
+             # Create new array with same shape but first dim multiplied by nworld
+             new_shape = list(x.shape)
+             new_shape[0] = nworld
+@@ -8876,6 +9007,11 @@
+                 self.mjc_geom_to_newton_shape,
+                 self.mjw_model.geom_type,
+                 self._mujoco.mjtGeom.mjGEOM_MESH,
++                self._mujoco.mjtGeom.mjGEOM_SPHERE,
++                self._mujoco.mjtGeom.mjGEOM_CAPSULE,
++                self._mujoco.mjtGeom.mjGEOM_ELLIPSOID,
++                self._mujoco.mjtGeom.mjGEOM_CYLINDER,
++                self._mujoco.mjtGeom.mjGEOM_BOX,
+                 self.mjw_model.geom_dataid,
+                 self.mjw_model.mesh_pos,
+                 self.mjw_model.mesh_quat,
+@@ -8899,6 +9035,8 @@
+                 self.mjw_model.geom_solmix,
+                 self.mjw_model.geom_gap,
+                 self.mjw_model.geom_margin,
++                self.mjw_model.geom_aabb,
++                self.mjw_model.geom_rbound,
+             ],
+             device=self.model.device,
+         )
+@@ -8918,10 +9056,7 @@
+             inputs=[
+                 self.model.shape_transform,
+                 self.model.shape_scale,
+-                self._mjc_site_shape_index,
+-                self._mjc_site_is_global,
+-                self._shapes_per_world,
+-                self._first_env_shape_base,
++                self._mjc_site_to_newton_shape,
+             ],
+             outputs=[
+                 self.mjw_model.site_pos,
+@@ -9447,7 +9582,7 @@
+
+         MuJoCo's separate_worlds mode creates identical copies of a single MuJoCo model
+         for each Newton world. This requires:
+-        1. All worlds have the same number of bodies, joints, shapes, and equality constraints
++        1. All worlds have the same number of bodies, joints, and equality constraints
+         2. Entity types match across corresponding entities in each world
+         3. Corresponding joints have the same linear/angular DOF counts in each world
+         4. Global world (-1) only contains static shapes (no bodies, joints, or constraints)
+@@ -9469,7 +9604,6 @@
+
+         body_world = model.body_world.numpy()
+         joint_world = model.joint_world.numpy()
+-        shape_world = model.shape_world.numpy()
+         # finalize() materializes this as an empty array at zero rows; guard on the count anyway
+         # so models assembled without the standard pipeline still work.
+         eq_constraint_world = (
+@@ -9516,12 +9650,10 @@
+
+         # --- Check entity count homogeneity ---
+         # Count entities per world (excluding global shapes)
+-        non_global_shapes = shape_world[shape_world >= 0]
+
+         for entity_name, world_arr in [
+             ("bodies", body_world),
+             ("joints", joint_world),
+-            ("shapes", non_global_shapes),
+             ("equality constraints", eq_constraint_world),
+             ("mimic constraints", mimic_world),
+         ]:
+@@ -9572,23 +9704,17 @@
+                     f"but other worlds have {dims[1:].tolist()}."
+                 )
+
+-        # Only check non-global shapes
+-        shapes_per_world = len(non_global_shapes) // world_count if world_count > 0 else 0
+-        if shapes_per_world > 0:
+-            shape_type = model.shape_type.numpy()
+-            # Get shape types for non-global shapes only
+-            non_global_shape_types = shape_type[shape_world >= 0]
+-            shape_types_2d = non_global_shape_types.reshape(world_count, shapes_per_world)
+-            # Vectorized mismatch check
+-            mismatches = shape_types_2d != shape_types_2d[0]
+-            if np.any(mismatches):
+-                s = np.argmax(np.any(mismatches, axis=0))
+-                types = shape_types_2d[:, s]
+-                raise ValueError(
+-                    f"SolverMuJoCo requires homogeneous worlds. "
+-                    f"Shape types mismatch at position {s}: world 0 has type {types[0]}, "
+-                    f"but other worlds have types {types[1:].tolist()}."
+-                )
++            bodies_per_world = model.body_count // world_count
++            for name in ("joint_parent", "joint_child"):
++                bodies = getattr(model, name).numpy().reshape(world_count, joints_per_world)
++                local_bodies = np.where(bodies >= 0, bodies % bodies_per_world, -1)
++                mismatch = local_bodies != local_bodies[0]
++                if np.any(mismatch):
++                    world, joint = np.argwhere(mismatch)[0]
++                    raise ValueError(
++                        f"SolverMuJoCo requires matching {name}: world {world}, joint {joint} "
++                        f"references body {local_bodies[world, joint]}, expected {local_bodies[0, joint]}."
++                    )
+
+         constraints_per_world = (model.mujoco.equality_constraint_count // world_count) if world_count > 0 else 0
+         if constraints_per_world > 0:
+--- a/mujoco_warp/_src/collision_driver.py
++++ b/mujoco_warp/_src/collision_driver.py
+@@ -335,17 +335,29 @@
+
+
+ @wp.func
++def _mesh_missing(
++  # Model:
++  geom_dataid: wp.array2d[int],
++  # In:
++  geom: int,
++  geomtype: int,
++  dataid_id: int,
++) -> bool:
++  # with per-world meshes (batched geom_dataid), a mesh geom with dataid -1 is absent from a world
++  return (geomtype == GeomType.MESH) and (geom_dataid[dataid_id, geom] < 0)  # kernel_analyzer: ignore
++
++
++@wp.func
+ def _add_geom_pair(
+-  # Model:
+-  geom_type: wp.array[int],
+-  nxn_pairid: wp.array[wp.vec2i],
+   # Data in:
+   naconmax_in: int,
+   # In:
+   geom1: int,
+   geom2: int,
++  type1: int,
++  type2: int,
+   worldid: int,
+-  nxnid: int,
++  pairid: wp.vec2i,
+   # Data out:
+   ncollision_out: wp.array[int],
+   # Out:
+@@ -353,30 +365,29 @@
+   collision_pairid_out: wp.array[wp.vec2i],
+   collision_worldid_out: wp.array[int],
+ ):
+-  pairid = wp.atomic_add(ncollision_out, 0, 1)
+-
+-  if pairid >= naconmax_in:
++  cid = wp.atomic_add(ncollision_out, 0, 1)
++
++  if cid >= naconmax_in:
+     return
+-
+-  type1 = geom_type[geom1]
+-  type2 = geom_type[geom2]
+
+   if type1 > type2:
+     pair = wp.vec2i(geom2, geom1)
+   else:
+     pair = wp.vec2i(geom1, geom2)
+
+-  collision_pair_out[pairid] = pair
+-  collision_pairid_out[pairid] = nxn_pairid[nxnid]
+-  collision_worldid_out[pairid] = worldid
++  collision_pair_out[cid] = pair
++  collision_pairid_out[cid] = pairid
++  collision_worldid_out[cid] = worldid
+
+
+ @cache_kernel
+-def _sap_project(opt_broadphase: int):
++def _sap_project(opt_broadphase: int, ngeom_dataid: int):
+   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+   def sap_project(
+     # Model:
+     ngeom: int,
++    geom_type: wp.array[int],
++    geom_dataid: wp.array2d[int],
+     geom_rbound: wp.array2d[float],
+     geom_margin: wp.array2d[float],
+     geom_gap: wp.array2d[float],
+@@ -393,6 +404,20 @@
+   ):
+     worldid, geomid = wp.tid()
+
++    sort_index_out[worldid, geomid] = geomid
++    if wp.static(opt_broadphase == BroadphaseType.SAP_SEGMENTED):
++      if geomid == 0:
++        segmented_index_out[worldid] = worldid * ngeom
++        if worldid == nworld_in - 1:
++          segmented_index_out[nworld_in] = nworld_in * ngeom
++
++    if wp.static(ngeom_dataid > 1):
++      # an inverted interval at the end of the axis: no bounded geom sweeps over a missing mesh
++      if _mesh_missing(geom_dataid, geomid, geom_type[geomid], worldid % ngeom_dataid):
++        projection_lower_out[worldid, geomid] = MJ_MAXVAL
++        projection_upper_out[worldid, geomid] = -MJ_MAXVAL
++        return
++
+     xpos = geom_xpos_in[worldid, geomid]
+     rbound = geom_rbound[worldid % geom_rbound.shape[0], geomid]
+
+@@ -403,19 +428,12 @@
+     radius = rbound + geom_margin[worldid % geom_margin.shape[0], geomid] + geom_gap[worldid % geom_gap.shape[0], geomid]
+     center = wp.dot(direction_in, xpos)
+
+-    sort_index_out[worldid, geomid] = geomid
+     if not wp.isnan(center):
+       projection_lower_out[worldid, geomid] = center - radius
+       projection_upper_out[worldid, geomid] = center + radius
+     else:
+       projection_lower_out[worldid, geomid] = MJ_MAXVAL
+       projection_upper_out[worldid, geomid] = MJ_MAXVAL
+-
+-    if wp.static(opt_broadphase == BroadphaseType.SAP_SEGMENTED):
+-      if geomid == 0:
+-        segmented_index_out[worldid] = worldid * ngeom
+-        if worldid == nworld_in - 1:
+-          segmented_index_out[nworld_in] = nworld_in * ngeom
+
+   return sap_project
+
+@@ -427,6 +445,7 @@
+   ngeom_rbound: int,
+   ngeom_margin: int,
+   ngeom_gap: int,
++  ngeom_dataid: int,
+   enable_sleep: bool = False,
+   incremental: bool = False,
+ ):
+@@ -436,6 +455,7 @@
+     ngeom: int,
+     geom_type: wp.array[int],
+     geom_bodyid: wp.array[int],
++    geom_dataid: wp.array2d[int],
+     geom_aabb: wp.array3d[wp.vec3],
+     geom_rbound: wp.array2d[float],
+     geom_margin: wp.array2d[float],
+@@ -491,6 +511,14 @@
+       if pairid[0] < -1 and pairid[1] < 0:
+         continue
+
++      type1 = geom_type[geom1]
++      type2 = geom_type[geom2]
++
++      if wp.static(ngeom_dataid > 1):
++        dataid_id = worldid % ngeom_dataid
++        if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
++          continue
++
+       if wp.static(enable_sleep):
+         b1 = geom_bodyid[geom1]
+         b2 = geom_bodyid[geom2]
+@@ -520,13 +548,13 @@
+         or pairid[1] >= 0
+       ):
+         _add_geom_pair(
+-          geom_type,
+-          nxn_pairid,
+           naconmax_in,
+           geom1,
+           geom2,
++          type1,
++          type2,
+           worldid,
+-          idx,
++          pairid,
+           ncollision_out,
+           collision_pair_out,
+           collision_pairid_out,
+@@ -610,9 +638,9 @@
+   segmented_index = wp.empty(d.nworld + 1 if m.opt.broadphase == BroadphaseType.SAP_SEGMENTED else 0, dtype=int)
+
+   wp.launch(
+-    kernel=_sap_project(m.opt.broadphase),
++    kernel=_sap_project(m.opt.broadphase, m.geom_dataid.shape[0]),
+     dim=(d.nworld, m.ngeom),
+-    inputs=[m.ngeom, m.geom_rbound, m.geom_margin, m.geom_gap, d.geom_xpos, d.nworld, direction],
++    inputs=[m.ngeom, m.geom_type, m.geom_dataid, m.geom_rbound, m.geom_margin, m.geom_gap, d.geom_xpos, d.nworld, direction],
+     outputs=[
+       projection_lower.reshape((-1, m.ngeom)),
+       projection_upper,
+@@ -654,6 +682,7 @@
+       m.geom_rbound.shape[0],
+       m.geom_margin.shape[0],
+       m.geom_gap.shape[0],
++      m.geom_dataid.shape[0],
+       enable_sleep,
+       incremental,
+     ),
+@@ -662,6 +691,7 @@
+       m.ngeom,
+       m.geom_type,
+       m.geom_bodyid,
++      m.geom_dataid,
+       m.geom_aabb,
+       m.geom_rbound,
+       m.geom_margin,
+@@ -688,6 +718,7 @@
+   ngeom_rbound: int,
+   ngeom_margin: int,
+   ngeom_gap: int,
++  ngeom_dataid: int,
+   enable_sleep: bool = False,
+   incremental: bool = False,
+ ):
+@@ -696,6 +727,7 @@
+     # Model:
+     geom_type: wp.array[int],
+     geom_bodyid: wp.array[int],
++    geom_dataid: wp.array2d[int],
+     geom_aabb: wp.array3d[wp.vec3],
+     geom_rbound: wp.array2d[float],
+     geom_margin: wp.array2d[float],
+@@ -721,6 +753,13 @@
+     geom = nxn_geom_pair[elementid]
+     geom1 = geom[0]
+     geom2 = geom[1]
++    type1 = geom_type[geom1]
++    type2 = geom_type[geom2]
++
++    if wp.static(ngeom_dataid > 1):
++      dataid_id = worldid % ngeom_dataid
++      if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
++        return
+
+     if wp.static(enable_sleep):
+       b1 = geom_bodyid[geom1]
+@@ -747,20 +786,21 @@
+         if not skipped_pass1:
+           return
+
++    pairid = nxn_pairid[elementid]
+     if (
+       wp.static(_broadphase_filter(opt_broadphase_filter, ngeom_aabb, ngeom_rbound, ngeom_margin, ngeom_gap))(
+         geom_aabb, geom_rbound, geom_margin, geom_gap, geom_xpos_in, geom_xmat_in, geom1, geom2, worldid
+       )
+-      or nxn_pairid[elementid][1] >= 0
++      or pairid[1] >= 0
+     ):
+       _add_geom_pair(
+-        geom_type,
+-        nxn_pairid,
+         naconmax_in,
+         geom1,
+         geom2,
++        type1,
++        type2,
+         worldid,
+-        elementid,
++        pairid,
+         ncollision_out,
+         collision_pair_out,
+         collision_pairid_out,
+@@ -830,6 +870,7 @@
+         m.geom_rbound.shape[0],
+         m.geom_margin.shape[0],
+         m.geom_gap.shape[0],
++        m.geom_dataid.shape[0],
+         enable_sleep,
+         incremental,
+       ),
+@@ -837,6 +878,7 @@
+       inputs=[
+         m.geom_type,
+         m.geom_bodyid,
++        m.geom_dataid,
+         m.geom_aabb,
+         m.geom_rbound,
+         m.geom_margin,

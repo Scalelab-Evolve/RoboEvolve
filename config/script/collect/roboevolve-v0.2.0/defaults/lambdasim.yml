@@ -1,0 +1,27 @@
+defaults:
+  - planner.yml
+  - _self_
+
+physics: lambdasim
+
+planner_backend_options:
+  options:
+    warmup: false
+planner_timeout: 360
+
+background:
+  settings:
+    3dgs:
+      render_batch_size: 1
+
+data:
+  datasets:
+    frames:
+      options:
+        buffer_frames: 4
+        video_order:
+          - sensor/head_camera/rgb
+          - sensor/left_camera/rgb
+          - sensor/right_camera/rgb
+          - sensor/third_view_camera/rgb
+        video_workers: 2

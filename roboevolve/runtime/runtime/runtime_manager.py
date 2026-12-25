@@ -49,6 +49,7 @@ class RuntimeManagerCfg:
     share_world_services: bool = False
     ray_init_kwargs: dict[str, Any] = field(default_factory=dict)
     ray_actor_options: dict[str, Any] = field(default_factory=dict)
+    task_session: str = "task.base_task:TaskSession"
 
     def __post_init__(self):
         if type(self.device_capacity) is not int or self.device_capacity < 1:
@@ -464,8 +465,7 @@ class RuntimeManager:
         if application:
             schema = self._factory(application).config_type
         elif isinstance(cfg, Mapping) and "task" in cfg:
-            from task.base_task import TaskCfg
-            schema = TaskCfg
+            schema = self._factory(self.cfg.runtime_manager.task_session).config_type
         else:
             schema = WorldLaunchCfg
         if is_dataclass(cfg):
@@ -486,8 +486,8 @@ class RuntimeManager:
         if type(resolved.scene.num_envs) is not int or resolved.scene.num_envs < 1:
             raise ValueError("scene.num_envs must be a positive integer")
         if hasattr(resolved, "episode_ids") and hasattr(resolved, "task"):
-            from task.base_task import assign_episode_ids
-            assign_episode_ids(resolved, self.world_configs.values())
+            session_type = self._factory(self.cfg.runtime_manager.task_session)
+            session_type.assign_episode_ids(resolved, self.world_configs.values())
         if resolved.mode not in ("manual", "command"):
             raise ValueError("World mode must be manual or command")
         if reuse_runtime and name in self.runtimes:
@@ -536,14 +536,14 @@ class RuntimeManager:
             self.applications[instance_id] = application
             application.build(self, instance_id, cfg, plugins=plugins, configure_task=configure_task)
         elif hasattr(cfg, "task"):
-            from task.base_task import TaskSession
-            task, session = TaskSession.create(
+            session_type = self._factory(self.cfg.runtime_manager.task_session)
+            task, session = session_type.create(
                 self, instance_id, cfg, plugins=plugins, configure_task=configure_task)
             self.applications[instance_id] = session
             self.register_session(session, session_id=instance_id, runtime_ids=(instance_id,))
             self.world_configs[instance_id] = task.cfg
         else:
-            from roboevolve.scene.scene import materialize_world_cfg
+            from roboevolve.runtime import materialize_world_cfg
             native = materialize_world_cfg(cfg)
             self.create_world(instance_id, native, self._factory(cfg.builder)(),
                               world_id=cfg.world_id or f"{instance_id}:world")

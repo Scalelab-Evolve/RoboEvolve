@@ -52,6 +52,7 @@ class MuJoCoCameraRenderer(BaseRenderer):
     def __init__(self, cfg):
         self.stage = self.source = self.plan = None
         self.worker_count = getattr(cfg, 'workers', 4)
+        self.usd_textures = getattr(cfg, 'usd_textures', False)
         if type(self.worker_count) is not int or self.worker_count < 1:
             raise ValueError("MuJoCo renderer workers must be a positive integer")
         self.pools = []
@@ -153,7 +154,8 @@ class MuJoCoCameraRenderer(BaseRenderer):
             root = self.roots[env]
             representative = representatives.setdefault(prototype, root)
             if prototype not in self.scenes:
-                self.scenes[prototype] = VisualScene(self.stage, representative, self.roots, frame.layout)
+                self.scenes[prototype] = VisualScene(
+                    self.stage, representative, self.roots, frame.layout, usd_textures=self.usd_textures)
             scene = self.scenes[prototype]
             body_ids, frame_ids = [], []
             anchor = None

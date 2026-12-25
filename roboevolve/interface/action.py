@@ -262,12 +262,15 @@ def compose_actions(commands: Iterable[ActionCommand]) -> ActionCommand | None:
                 if length < duration:
                     out[length:, target] = tensor[length - 1, offset]
         merged[name] = ControlGroup(out, mask, streams[0].action_type)
+    single_step = tuple(env for c in values for env in c.envs
+                        if env in c.metadata.get("single_step_chassis_envs", ()))
     return ActionCommand(
         world=world,
         envs=envs,
         robot_name=robot,
         groups=merged,
         metadata={"composed": True, "source_count": len(values),
+                  **({"single_step_chassis_envs": single_step} if single_step else {}),
                   **({"dt": next(iter(timesteps))} if timesteps else {})},
         set_state=values[0].set_state,
     )

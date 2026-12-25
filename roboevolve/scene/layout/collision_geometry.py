@@ -4,6 +4,7 @@ Parts stay separate across links/colliders. A concave mesh is conservatively
 enclosed by its hull, never split into components that could omit a cooked hull.
 """
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -68,6 +69,15 @@ def usd_collision_geometry(stage, root_path):
         return None
     return CollisionGeometry(tuple(vertices), ('',)*len(vertices),
                              torch.tensor([[0., 0., 0., 0., 0., 0., 1.]]).repeat(len(vertices), 1))
+
+
+@cache
+def link_collision_vertices(path, *links):
+    """Read the collision vertices of each USD link in its own frame."""
+    from pxr import Usd
+
+    stage = Usd.Stage.Open(str(path))
+    return tuple(torch.cat(usd_collision_geometry(stage, link).vertices) for link in links)
 
 
 def _origin(element):

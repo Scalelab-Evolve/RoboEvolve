@@ -9,6 +9,23 @@ from roboevolve.plugin.plugin_manager import BaseTool, ExecutionSpec, ToolSpec
 from plugin.common.batch import selected_env_ids
 
 
+def gripper_joint_bounds(spec, qpos):
+    """Calibrated [closed, open] device positions in gripper joint order."""
+    names = spec["gripper_joints"]
+    endpoints = spec.get("gripper_joint_positions")
+    bounds = qpos.new_tensor([endpoints[name] for name in names] if endpoints
+                             else [spec["gripper_scale"]] * len(names))
+    if not names or bounds.shape != (len(names), 2):
+        raise ValueError("Gripper endpoints require one [closed, open] pair per joint")
+    if not endpoints:
+        # Match the actuator's physical clamp; a negative calibration endpoint
+        # need not be reachable. Per-joint endpoints may instead be signed.
+        bounds[:, 0].clamp_(min=spec.get("gripper_min", 0.))
+    if not torch.isfinite(bounds).all() or (bounds[:, 0] == bounds[:, 1]).any():
+        raise ValueError("Gripper endpoints must be finite, distinct [closed, open] positions")
+    return bounds
+
+
 def gripper_opening(observation, robot, arm, *, env_ids=None):
     """Measured opening per finger as [env, joint], with 0 closed and 1 open.
 
@@ -21,17 +38,7 @@ def gripper_opening(observation, robot, arm, *, env_ids=None):
     spec = description["arms"][arm]
     names = spec["gripper_joints"]
     indices = [description["joint_names"].index(name) for name in names]
-    endpoints = spec.get("gripper_joint_positions")
-    bounds = qpos.new_tensor([endpoints[name] for name in names] if endpoints
-                             else [spec["gripper_scale"]] * len(names))
-    if not names or bounds.shape != (len(names), 2):
-        raise ValueError("Gripper endpoints require one [closed, open] pair per joint")
-    if not endpoints:
-        # Match the actuator's physical clamp; a negative calibration endpoint
-        # need not be reachable. Per-joint endpoints may instead be signed.
-        bounds[:, 0].clamp_(min=spec.get("gripper_min", 0.))
-    if not torch.isfinite(bounds).all() or (bounds[:, 0] == bounds[:, 1]).any():
-        raise ValueError("Gripper endpoints must be finite, distinct [closed, open] positions")
+    bounds = gripper_joint_bounds(spec, qpos)
     return (qpos[:, indices] - bounds[:, 0]) / (bounds[:, 1] - bounds[:, 0])
 
 

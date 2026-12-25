@@ -1,0 +1,9 @@
+# Use this calibration only when explicitly requested.
+enabled_by_default: false
+when:
+  robot: {name: robot, embodiment: aloha-agilex-mobile}
+  robot_count: 1
+sim:
+  solver_cfg:
+    impratio: 10.0
+    jacobian: sparse

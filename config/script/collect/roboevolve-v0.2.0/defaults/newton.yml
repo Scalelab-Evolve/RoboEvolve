@@ -1,0 +1,8 @@
+# Keep the ALOHA contact pipeline independent of Isaac Lab's MJWarp defaults.
+physics_options:
+  num_substeps: 8
+  solver_cfg:
+    integrator: implicitfast
+    nconmax: 1024
+    njmax: 2048
+    use_mujoco_contacts: false

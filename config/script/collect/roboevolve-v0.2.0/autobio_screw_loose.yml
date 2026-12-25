@@ -1,0 +1,37 @@
+defaults:
+  - defaults/autobio.yml
+  - _self_
+
+task: autobio.screw_loose
+seed: 19672130
+
+planner_backend_options:
+  options:
+    num_knots: 32
+planner_timeout: 360
+
+task_options:
+  lab_supply: autobio_tube_rack/0
+  randomize: true
+
+sensor:
+  camera:
+    third_view:
+      eye: [0.33, 0.24, 1.27]
+      target: [0.045, -0.235, 0.965]
+
+data:
+  datasets:
+    frames:
+      keys:
+        - robot/robot/qpos
+        - robot/robot/target_qpos
+        - robot/robot/link/fl_link6/pose
+        - robot/robot/link/fr_link6/pose
+        - actor/*/pose
+        - actor/*/qpos
+        - sensor/*/rgb
+        - sensor/*/intrinsic_matrices
+        - sensor/*/pos_w
+        - sensor/*/quat_w_world
+        - sensor/screw/contacts

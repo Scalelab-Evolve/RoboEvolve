@@ -206,13 +206,13 @@ class CuroboPlannerTool(BaseTool):
                 responses.append(PlanResponse(True, 'success', trajectory))
         return responses
 
-    def _collision_world(self, observation, envs, group, env_id):
+    def _collision_worlds(self, observation, envs, group):
         if getattr(self.planner_manager, "backend_options", {}).get("options", {}).get("disable_collision_world", False):
-            return None
+            return (None,) * len(envs)
         from plugin.tool.planner.curobo_planner.protocol import CollisionWorld
         value = self.collision_reader.read(observation, envs)
         if value is None:
-            return None
+            return (None,) * len(envs)
         key, cloud = value
         if key not in self._collision_wire:
             self._collision_wire = {key: CollisionWorld.from_value(dict(id=key[0], timestamp=key[1],
@@ -222,7 +222,7 @@ class CuroboPlannerTool(BaseTool):
             # Empty geometry is invariant under base motion. Preserve its
             # publication identity (to clear an older world), but allow all
             # environments to share one native planning batch.
-            return self._collision_wire[key]
+            return (self._collision_wire[key],) * len(envs)
         binding = self._group_by_name[group]
         arms = _robot_value(self.robot_cfg, 'arms')
         if arms is None:
@@ -233,10 +233,13 @@ class CuroboPlannerTool(BaseTool):
             if len(matches) != 1:
                 raise ValueError('Collision planning requires an unambiguous robot base_link')
             base_link = matches[0]['base_link']
-        base = Pose(observation.read(f'robot/{self.robot_name}/link/{base_link}/pose', env_ids=(env_id,)))
+        # Multiple grasp candidates can reference the same environment.
+        ids = tuple(dict.fromkeys(envs))
+        base = Pose(observation.read(f'robot/{self.robot_name}/link/{base_link}/pose', env_ids=ids))
         inverse = Pose.from_matrix(torch.linalg.inv(base.to_transformation_matrix()))
-        wire_pose = TargetFrame.from_value(inverse)
-        return self._collision_wire[key].with_pose([*wire_pose.position, *wire_pose.quaternion])
+        poses = inverse[:, [0, 1, 2, 6, 3, 4, 5]].detach().cpu().tolist()
+        worlds = {env: self._collision_wire[key].with_pose(pose) for env, pose in zip(ids, poses)}
+        return tuple(worlds[env] for env in envs)
 
     def run(
         self,
@@ -383,17 +386,18 @@ class CuroboPlannerTool(BaseTool):
         path_metadata = [dict() for _ in rows]
         failures = [[] for _ in rows]
         for group in selected_groups:
+            if ik_max_joint_delta is None and collision_world is None:
+                worlds = self._collision_worlds(observation, selected_envs, group)
+            else:
+                worlds = (collision_world,) * len(rows)
             requests = []
             for index, (row, env_id) in enumerate(zip(rows, selected_envs)):
-                scene = collision_world
-                if ik_max_joint_delta is None and scene is None:
-                    scene = self._collision_world(observation, selected_envs, group, env_id)
                 requests.append(PlanRequest(
                     group, row, None if target_joints is not None else
                     self._backend_target(target_maps[index][group], group, observation, env_id),
                     target_joints=goals[index] if target_joints is not None else None,
                     qpos_joint_names=all_joint_names, dt=dt, max_attempts=max_attempts,
-                    world=scene, metadata=row_metadata[index],
+                    world=worlds[index], metadata=row_metadata[index],
                 ))
             if ik_max_joint_delta is None:
                 responses = self.planner_manager.plan_batch(tuple(requests))

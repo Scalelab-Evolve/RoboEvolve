@@ -153,6 +153,7 @@ class NavigationPlanner(BaseTool):
             try:
                 xy = nav.plan(start[row,:2].tolist(),target[row,:2].tolist())
                 path = target[row].expand(len(xy)-1,-1).clone()
+                path[:,2] = start[row,2]
                 path[:,:2] = target.new_tensor(xy[1:])
                 for i in range(0 if args.get('holonomic',False) else len(path)-1):
                     delta = path[i+1,:2]-path[i,:2]

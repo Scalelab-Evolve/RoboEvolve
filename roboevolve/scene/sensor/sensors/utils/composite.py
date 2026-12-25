@@ -68,7 +68,7 @@ def foreground_mask(depth, rays, positions, rotations, origins, cfg, output):
 
 
 def compose(rgb, depth, mask, background, cfg, *, options=None, rays=None, positions=None,
-            rotations=None, origins=None, rgba=None):
+            rotations=None, origins=None, rgba=None, use_matte=False):
     from roboevolve.scene.sensor.sensors.utils.sampling import srgb_to_linear, linear_to_srgb
     if options is None:
         from roboevolve.scene.sensor.sensors.utils.pipeline import render_options
@@ -112,6 +112,13 @@ def compose(rgb, depth, mask, background, cfg, *, options=None, rays=None, posit
         mixed_rgb = linear_to_srgb(torch.where(foreground,srgb_to_linear(rgb),srgb_to_linear(background["rgb"])*(1-shadow)))
     else:
         mixed_rgb = torch.where(foreground,rgb,background["rgb"])
+    if use_matte and options["rgb_mode"] == "composite":
+        # Transparent RTX surfaces can contribute color without a depth hit.
+        # Keep finite-depth workspace and occlusion decisions intact.
+        coverage = rgba[..., 3:].float() / 255.
+        transparent = torch.isposinf(depth) & (coverage > 0)
+        color = torch.lerp(srgb_to_linear(background["rgb"]), srgb_to_linear(rgb), coverage)
+        mixed_rgb = torch.where(transparent, linear_to_srgb(color), mixed_rgb)
     exported = torch.where(foreground,depth,0.)
     if options["depth_mode"] == "mixed":
         exported = torch.where(foreground,depth,torch.where(valid,bg_depth,0.))

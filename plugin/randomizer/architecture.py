@@ -26,6 +26,7 @@ class SceneRecipe:
     background: dict | None = None
     placement: dict | None = None
     capture: dict = field(default_factory=dict)
+    shared_table: bool = False
 
     def resolve_selected(self, resources, *, seed, env_ids, num_envs):
         recipe = deepcopy(self)
@@ -41,7 +42,7 @@ class SceneRecipe:
                 table[key] = [value[env] for env in env_ids]
         return recipe.resolve(resources, seed=seed, num_envs=len(env_ids))
 
-    def resolve(self, resources, *, seed, num_envs):
+    def resolve(self, resources, *, seed, num_envs, episode_ids=None):
         from plugin.randomizer.scene_pool import DEFAULT_TASK_CONFIG, select_scene
         from omegaconf import OmegaConf
         if self.catalog is None:
@@ -49,7 +50,7 @@ class SceneRecipe:
                 raise ValueError('Scene sampling requires a scene catalog')
             return deepcopy(self.options), deepcopy(self.background), None, None
         options, background, spacing, record = select_scene(self.task, resources=resources,
-            seed=seed, num_envs=num_envs, task_options=self.options,
+            seed=seed, num_envs=num_envs, task_options=self.options, episode_ids=episode_ids,
             pool_path=DEFAULT_TASK_CONFIG if self.catalog == 'default' else self.catalog,
             scene_id=self.scene_id, random_task_assets=self.random_task_assets,
             background_settings=(self.background or {}).get('settings'))
@@ -58,7 +59,8 @@ class SceneRecipe:
             config = dict(task=self.task, seed=seed, num_envs=num_envs, task_options=deepcopy(self.options),
                 task_config=self.catalog, scene_id=record['scene_id'], random_task_assets=self.random_task_assets,
                 placement=deepcopy(self.placement), capture=deepcopy(self.capture))
-            record['placement'] = resolve_collection_scene(config, resources, selected=(options, background, spacing, record))
+            record['placement'] = resolve_collection_scene(config, resources, selected=(options, background, spacing, record),
+                                                            shared_table=self.shared_table, episode_ids=episode_ids)
             options = config['task_options']
         calibrated = background['3dgs']
         background = OmegaConf.to_container(OmegaConf.merge(background,
@@ -154,7 +156,7 @@ class ArchitecturePlan:
         self.actors[name] = ActorDeclaration(name, kind, path, pose, options)
 
     def selected_actors(self, env_ids, num_envs):
-        from plugin.randomizer.declarations import RandomPose
+        from plugin.randomizer.declarations import RandomClothPose, RandomPose
         from roboevolve.utils.pose import Pose
         import torch
         result = []
@@ -164,7 +166,7 @@ class ArchitecturePlan:
                 if len(path) != num_envs:
                     raise ValueError(f'{item.name}: explicit assets require one row per World env')
                 path = tuple(path[env] for env in env_ids)
-            if pose is not None and not isinstance(pose, RandomPose):
+            if pose is not None and not isinstance(pose, (RandomClothPose, RandomPose)):
                 values = pose[:] if isinstance(pose, Pose) else torch.as_tensor(pose)
                 values = values.reshape(-1, 7)
                 if values.shape[0] == 1:

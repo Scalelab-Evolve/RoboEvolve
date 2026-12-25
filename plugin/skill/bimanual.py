@@ -13,6 +13,49 @@ def move_both_to_pose(ctx, left_target_pose, right_target_pose):
                               'right': ctx.signal(right_target_pose, (7,), name='right_target_pose')})
 
 
+@skill(signals=('left_path', 'right_path'))
+def follow_paired_path(ctx, left_path, right_path, max_velocity=.35, max_acceleration=.65):
+    """Track synchronized left and right TCP waypoints in one joint solve."""
+    if left_path.ndim != 3 or left_path.shape != right_path.shape or left_path.shape[1] == 0 or left_path.shape[2] != 7:
+        raise ValueError('Paired paths require matching [env, waypoint, 7] tensors')
+    paths = {ctx.description['arms'][arm]['ee_link']: path
+             for arm, path in (('left', left_path), ('right', right_path))}
+    return plan_targets(ctx, {'left': left_path[:, -1], 'right': right_path[:, -1]}, path=paths,
+                        max_velocity=max_velocity, max_acceleration=max_acceleration, max_skipped_waypoints=0)
+
+
+@skill(signals=('left_target_pose', 'right_target_pose'))
+def approach_paired_grasps(ctx, left_target_pose, right_target_pose, distance=.08, steps=8):
+    """Choose equivalent jaw rolls with reachable pre-grasps and straight paired entries."""
+    from roboevolve.utils.pose import Pose
+    import math
+    left, right = Pose(left_target_pose), Pose(right_target_pose)
+    left_flip = left.add_rotation((math.pi, 0., 0.), coord=left)
+    right_flip = right.add_rotation((math.pi, 0., 0.), coord=right)
+    offsets = ctx.qpos.new_zeros(steps, 3)
+    offsets[:, 0] = torch.linspace(-distance, 0., steps + 1, device=offsets.device)[1:]
+    for pair in ((left_flip, right_flip), (left, right_flip), (left_flip, right), (left, right)):
+        grips = dict(zip(('left', 'right'), pair))
+        approach = plan_targets(ctx, {arm: pose.add_bias((-distance, 0., 0.))[:] for arm, pose in grips.items()})
+        if isinstance(approach, PlanningFailure):
+            failure = approach
+            continue
+        goals = {arm: pose[:] for arm, pose in grips.items()}
+        path = {ctx.description['arms'][arm]['ee_link']: Pose(pose[:][:, None]).add_bias(offsets)[:]
+                for arm, pose in grips.items()}
+        settings = dict(path=path, max_velocity=.35, max_acceleration=.65, max_skipped_waypoints=0)
+        joints = approach.group('joint')
+        predicted = torch.where(joints.mask[-1], joints.values[-1], ctx.qpos)
+        preview = plan_targets(ctx, goals, start_qpos=predicted, **settings)
+        if isinstance(preview, PlanningFailure):
+            failure = preview
+            continue
+        yield from ctx.command(approach)
+        yield from ctx.command(plan_targets(ctx, goals, **settings))
+        return True
+    raise PlanningSuspended(failure)
+
+
 def arm_context(ctx, arm):
     return Context(ctx.manager, ctx.observation, ctx.envs, {**ctx.common, 'arm': arm})
 
@@ -176,5 +219,5 @@ def handover(ctx, actor, from_arm, to_arm, *, grasp, pre_narrow=None, retreat=No
 
 
 def register(manager):
-    register_tools(manager, (move_both_to_pose, together_open_gripper, together_close_gripper, dual_pick, handover),
+    register_tools(manager, (move_both_to_pose, follow_paired_path, approach_paired_grasps, together_open_gripper, together_close_gripper, dual_pick, handover),
                    dependencies=('skill.pick_place', 'interaction.grasp_annotations'))

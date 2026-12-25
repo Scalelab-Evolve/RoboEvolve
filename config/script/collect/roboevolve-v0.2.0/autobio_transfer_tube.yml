@@ -1,0 +1,7 @@
+defaults:
+  - defaults/planner.yml
+  - defaults/autobio.yml
+  - _self_
+
+task: autobio.transfer_tube
+seed: 1445333149

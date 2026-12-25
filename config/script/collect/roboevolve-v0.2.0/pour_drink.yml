@@ -1,0 +1,38 @@
+defaults:
+  - defaults/lambdasim.yml
+  - _self_
+
+task: tabletop.pour_drink
+seed: 2026120205
+
+task_options:
+  fluid_solver: lambdasim_df_sph
+  randomize: true
+  robot_pose: [0, -0.65, 0, 0, 0, 0.7071067811865476, 0.7071067811865476]
+
+render:
+  carb_settings:
+    /rtx/rtpt/maxSpecularAndTransmissionBounces: 6
+
+sensor:
+  camera:
+    mix_3dgs:
+      transparent_foreground: true
+    third_view:
+      eye: [0.49, 0.57, 1.32]
+      target: [0.015, -0.03, 0.86]
+
+data:
+  datasets:
+    frames:
+      keys:
+        - robot/robot/qpos
+        - robot/robot/target_qpos
+        - robot/robot/link/fl_link6/pose
+        - robot/robot/link/fr_link6/pose
+        - actor/*/pose
+        - actor/*/qpos
+        - sensor/*/rgb
+        - sensor/*/intrinsic_matrices
+        - sensor/*/pos_w
+        - sensor/*/quat_w_world

@@ -12,6 +12,7 @@ class IsaacRTXRenderer(IsaacLabRenderer):
         self._keep_render_products_enabled = keep_render_products_enabled
         self._sink = None
         self._capture_generation = 0
+        self._warmed_products: set[int] = set()
 
     @staticmethod
     def _set_updates_enabled(render_data, enabled: bool) -> None:
@@ -65,6 +66,7 @@ class IsaacRTXRenderer(IsaacLabRenderer):
     def _capture_bound_scene(self, requests) -> None:
         import omni.kit.app
         from isaaclab.sim import SimulationContext
+        from isaaclab_physx.renderers.isaac_rtx_renderer_utils import wait_for_stage_load
 
         provider = self._scene_input.provider
         self._sink.update_transforms(provider)
@@ -77,19 +79,25 @@ class IsaacRTXRenderer(IsaacLabRenderer):
         setting = "/app/player/playSimulations"
         previous = sim.get_setting(setting)
         sim.set_setting(setting, False)
+        products = {id(request.render_data) for request in requests}
         try:
+            if products - self._warmed_products:
+                # Newly enabled products need render-only frames even after USD assets load.
+                wait_for_stage_load(10.0, settle_frames=4)
             omni.kit.app.get_app().update()
         finally:
             sim.set_setting(setting, previous)
         for request in requests:
             # Version-pinned SDK output conversion remains inside this renderer.
             self.native._read_annotator_output(request.render_data)
+        self._warmed_products.update(products)
 
     def _close_scene_input(self) -> None:
         sink = self._sink
         if sink is not None:
             sink.close()
         self._sink = None
+        self._warmed_products.clear()
         super()._close_scene_input()
 
     @staticmethod

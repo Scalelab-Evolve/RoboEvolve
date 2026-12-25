@@ -24,6 +24,9 @@ from typing import Any, Callable, Mapping, Sequence
 
 import torch
 
+from isaaclab.sim.spawners.shapes.shapes import spawn_geom_from_prim_type
+from isaaclab.sim.spawners.shapes.shapes_cfg import ShapeCfg
+from isaaclab.sim.utils import clone
 import isaaclab.sim as sim_utils
 from isaaclab.assets import AssetBaseCfg, ArticulationCfg, RigidObjectCfg
 from isaaclab.envs import ManagerBasedEnv, ManagerBasedEnvCfg
@@ -52,6 +55,22 @@ from roboevolve.scene.sensor.sensor_manager import SensorManager, SensorManagerC
 from roboevolve.scene.sensor.sensors.base_sensor import SensorCfg
 from roboevolve.utils.indexing import as_tensor, select_env_ids
 from roboevolve.utils.pose import Pose
+
+
+@clone
+def spawn_ground_plane(prim_path, cfg, translation=None, orientation=None, **kwargs):
+    """Create a static Z-up analytic floor using the common USD shape spawner."""
+    attributes = {"axis": "Z", "width": 100.0, "length": 100.0}
+    return spawn_geom_from_prim_type(
+        prim_path, cfg, "Plane", attributes, translation, orientation
+    )
+
+
+@configclass
+class AnalyticGroundCfg(ShapeCfg):
+    """World ground with an infinite collision surface at local Z = 0."""
+
+    func: Callable = spawn_ground_plane
 
 
 @configclass

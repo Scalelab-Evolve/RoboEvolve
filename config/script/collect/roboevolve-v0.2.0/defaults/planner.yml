@@ -1,0 +1,6 @@
+planner_backend_options:
+  options:
+    batch_size: 4
+    enable_graph_attempt: 1
+    max_attempts: 10
+    warmup: true
