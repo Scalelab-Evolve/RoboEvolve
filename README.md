@@ -15,6 +15,8 @@ The **ALOHA Manipulation Suite** adds ten tasks with scripted experts and an [XP
 | [AutoBio](task/autobio) | Loosen a tube cap, transfer a tube between racks | MuJoCo AutoBio |
 | [Liquids and cloth](task/tabletop) | Pour a drink, fold a garment | LambdaSim |
 
+For cloth and liquid tasks, run `bash roboevolve/engine/physics/lambdasim/setup-lambdasim.sh` in the simulator’s Python 3.12 environment. It installs the [LambdaSim](https://github.com/MooreThreads/MT-LambdaSim) 1.0.0 wheels in a project-local cache. NVIDIA GPUs require Vulkan 1.4.
+
 The supermarket, kitchen and laboratory benchmarks use [RoboRSIBench](https://github.com/Scalelab-Evolve/RoboRSIBench). Its [asset pack](https://www.modelscope.cn/datasets/byml2024/RoboRSIBenchAssets) is separate from the ALOHA assets.
 
 ## Run an expert

@@ -23,4 +23,11 @@ for cuda_lib in "$prefix"/lib/python3.12/site-packages/nvidia/{cuda_nvrtc,cuda_r
         export LD_LIBRARY_PATH="$cuda_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     fi
 done
+# Native SDK tests run without Kit, which normally provides the Vulkan 1.4 loader.
+if [[ ":${PYTHONPATH}:" == *":$PWD/.cache/lambdasim/site:"* && -n ${ISAAC_PATH:-} ]]; then
+    loader=("$ISAAC_PATH"/extscache/omni.gpu_foundation-*/bin/deps/libvulkan.so.1.4.*)
+    if [[ -f ${loader[0]} ]]; then
+        export LD_LIBRARY_PATH="${loader[0]%/*}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
+fi
 exec "$python_bin" "$@"

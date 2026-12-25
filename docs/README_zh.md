@@ -15,6 +15,8 @@ RoboEvolve 是用于采集专家示范和评测机器人策略的仿真平台。
 | [AutoBio](../task/autobio) | 拧松试管盖、在试管架之间转移试管 | MuJoCo AutoBio |
 | [流体与布料](../task/tabletop) | 倒饮料、折叠衣物 | LambdaSim |
 
+布料和流体任务需在仿真环境的 Python 3.12 下运行 `bash roboevolve/engine/physics/lambdasim/setup-lambdasim.sh`。脚本将 [LambdaSim](https://github.com/MooreThreads/MT-LambdaSim) 1.0.0 的 wheel 安装到项目缓存。NVIDIA GPU 需要支持 Vulkan 1.4。
+
 超市、厨房和实验室的基准评测使用 [RoboRSIBench](https://github.com/Scalelab-Evolve/RoboRSIBench)。其[资产包](https://www.modelscope.cn/datasets/byml2024/RoboRSIBenchAssets)与 ALOHA 任务资产需分别准备。
 
 ## 运行专家采集

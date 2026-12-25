@@ -1,4 +1,4 @@
-"""LambdaSim RendererBackend backed by lambdarenderer-ektro."""
+"""LambdaSim RendererBackend backed by mt-lambdarender-ektro."""
 from __future__ import annotations
 
 from collections import OrderedDict
