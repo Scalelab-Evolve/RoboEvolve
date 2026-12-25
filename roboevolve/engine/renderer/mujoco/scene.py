@@ -134,18 +134,23 @@ def _material(prim, gprim, uv, usd_textures=False):
     return (*srgb, float(opacity[0]) if opacity else 1.), texture, uv, emission
 
 
+def _read_texture(asset):
+    path = asset.resolvedPath or asset.path
+    resolved = Ar.GetResolver().Resolve(path)
+    handle = Ar.GetResolver().OpenAsset(resolved) if resolved else None
+    if handle is None:
+        raise ValueError(f"Could not resolve USD diffuse texture {path}")
+    with Image.open(io.BytesIO(handle.GetBuffer())) as image:
+        return image.convert("RGB")
+
+
 def _texture(spec, asset, textures, usd_textures=False):
     path = asset.resolvedPath or asset.path
     if path not in textures:
-        resolved = Ar.GetResolver().Resolve(path)
-        handle = Ar.GetResolver().OpenAsset(resolved) if resolved else None
-        if handle is None:
-            raise ValueError(f"Could not resolve USD diffuse texture {path}")
-        with Image.open(io.BytesIO(handle.GetBuffer())) as image:
-            pixels = np.asarray(image.convert("RGB"))
-            if usd_textures:
-                # USD st starts at the lower left. PIL provides rows from the top.
-                pixels = pixels[::-1]
+        pixels = np.asarray(_read_texture(asset))
+        if usd_textures:
+            # USD st starts at the lower left. PIL provides rows from the top.
+            pixels = pixels[::-1]
         name = f'texture{len(textures)}'
         spec.add_texture(name=name, type=mj.mjtTexture.mjTEXTURE_2D, width=pixels.shape[1],
                          height=pixels.shape[0], nchannel=3, data=pixels.ravel())
@@ -172,7 +177,17 @@ def _add_mesh(spec, body, prim, matrix, part, textures, materials, index, usd_te
         support = np.eye(3) * max(scale * .001, .0001)
         points = np.vstack((points, support, -support))
     rgba, texture, uv, emission = _material(binding, UsdGeom.Gprim(prim), uv, usd_textures)
-    texture_name = _texture(spec, texture, textures, usd_textures) if texture and uv_faces is not None else None
+    texture_name = None
+    if texture and uv_faces is not None:
+        texture_name = _texture(spec, texture, textures, usd_textures)
+    elif texture and usd_textures:
+        # Some robot links use a solid color map without authored UVs.
+        try:
+            colors = _read_texture(texture).getcolors(maxcolors=1)
+        except (OSError, ValueError):
+            colors = None
+        if colors:
+            rgba = (*(np.asarray(colors[0][1]) / 255.), rgba[3])
     key = rgba, texture_name, emission
     if key not in materials:
         material = spec.add_material(name=f'material{len(materials)}', rgba=rgba, emission=emission)
