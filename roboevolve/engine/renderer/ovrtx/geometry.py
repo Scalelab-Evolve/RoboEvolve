@@ -261,6 +261,12 @@ def prepare_geometry(scene, fixed, surfaces, local=None):
         shape.GetExtentAttr().Block()
         if path in fixed and prim.IsA(UsdGeom.Mesh):
             shape.GetNormalsAttr().Block()
+            # OVStage reads defaults. Some garments store topology and indexed
+            # UVs at a single USD time sample, while only points change in play.
+            for attr in prim.GetAuthoredAttributes():
+                if attr.GetName().startswith(("faceVertex", "primvars:")) and attr.GetNumTimeSamples() == 1:
+                    if attr.Get() is None:
+                        attr.Set(attr.Get(attr.GetTimeSamples()[0]))
         if path in surfaces:
             # Hidden frames publish empty topology; the next frame may fill it again.
             shape.MakeVisible()

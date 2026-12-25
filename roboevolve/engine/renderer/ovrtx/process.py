@@ -4,6 +4,7 @@ import multiprocessing
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from .batch import shared_images
@@ -53,6 +54,11 @@ class Engine:
             OVRTX_PXR_SCHEMA_AUTO_REGISTER="0",
             PYTHONPATH=str(root / ".cache/ovdeps"),
         )
+        # OVRTX's USD already provides ParticleField. Kit's extension registers
+        # the same aliases and prevents the worker from opening any stage.
+        if "PXR_PLUGINPATH_NAME" in env:
+            plugins = env["PXR_PLUGINPATH_NAME"].split(os.pathsep)
+            env["PXR_PLUGINPATH_NAME"] = os.pathsep.join(p for p in plugins if "usd_particle_field" not in p)
         if self.gpu is not None:
             env["CUDA_VISIBLE_DEVICES"] = self.gpu
         handles = None
@@ -63,7 +69,12 @@ class Engine:
                 self._slots, handles, self.images = allocate(cameras, batches, ordinal)
                 self.ipc_device = ordinal
             else:
-                fd = os.memfd_create("ovrtx-camera-batch")
+                if hasattr(os, "memfd_create"):
+                    fd = os.memfd_create("ovrtx-camera-batch")
+                else:
+                    # Some Linux Python builds omit memfd_create. Only the mmap survives launch.
+                    with tempfile.TemporaryFile() as shared:
+                        fd = os.dup(shared.fileno())
                 self.images = shared_images(fd, cameras, create=True)
             self.proc = subprocess.Popen(
                 [

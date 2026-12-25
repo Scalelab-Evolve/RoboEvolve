@@ -214,12 +214,21 @@ def parse_collection_args(argv=None):
     if dataset == "lerobo" and selected.data.datasets.frames.type != "lerobot":
         from script._collection.config import use_lerobot_writer
         use_lerobot_writer(selected, task_name or selected.task)
+    render_override = any(item.startswith("render.backend=") for item in dotlist)
+    if path == suite:
+        backend = overrides.get("renderer")
+        if not backend and "render" in overrides:
+            backend = OmegaConf.select(OmegaConf.merge(selected, overrides), "render.backend")
+        if backend in ("ovrtx", "mujoco"):
+            # Replace the Isaac RTX preset before applying backend-specific options.
+            selected.render = compose_config(CONFIG_ROOT / f"world/render/{backend}.yml")
+            if backend == "mujoco":
+                selected.render.usd_textures = True
+            render_override = True
     resolved = resolve_config(selected, explicit, dotlist)
     if diverse_assets:
         use_catalog_assets(resolved)
-    if resolved.get("physics") == "lambdasim" and not resolved.get("renderer") and "render.backend" not in {
-        value.partition("=")[0] for value in dotlist
-    }:
+    if resolved.get("physics") == "lambdasim" and not resolved.get("renderer") and not render_override:
         resolved["renderer"] = "auto"
     resolved["renderer"] = collection_renderer(resolved)
     expert = experts.get(task_key(resolved["task"]))

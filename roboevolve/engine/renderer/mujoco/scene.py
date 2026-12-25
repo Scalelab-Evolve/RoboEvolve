@@ -9,10 +9,9 @@ import mujoco as mj
 import numpy as np
 from PIL import Image
 from pxr import Ar, Gf, UsdGeom, UsdLux, UsdShade
-
-from roboevolve.utils.usd_structure import schema_prims
 from scipy.spatial.transform import Rotation
 
+from roboevolve.utils.usd_structure import schema_prims
 
 # The Python EGL binding initializes a process-global display on first use.
 _context_creation = Lock()
@@ -86,33 +85,56 @@ def _primitive(prim):
     return points, np.asarray(mesh.faces), None, None, prim
 
 
-def _material(prim, gprim):
+def _input(shader, name, default=None):
+    inp = shader.GetInput(name)
+    value = inp.Get() if inp else None
+    return default if value is None else value
+
+
+def _connected_texture(shader, name):
+    inp = shader.GetInput(name)
+    if inp:
+        for source in inp.GetConnectedSources()[0]:
+            asset = source.source.GetPrim().GetAttribute('inputs:file')
+            if asset:
+                return asset.Get()
+
+
+def _material(prim, gprim, uv, usd_textures=False):
     material = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()[0]
     color = gprim.GetDisplayColorAttr().Get()
     opacity = gprim.GetDisplayOpacityAttr().Get()
-    rgb = np.array(color[0] if color else (.5, .5, .5))
+    rgb = color[0] if color else (.5, .5, .5)
     texture = None
+    emission = 0.
     if material:
         for child in schema_prims(material.GetPrim(), UsdShade.Shader):
             shader = UsdShade.Shader(child)
             for key in ('diffuseColor', 'diffuse_color_constant'):
-                inp = shader.GetInput(key)
-                if inp and inp.Get() is not None:
-                    rgb = np.array(inp.Get())
-                if inp and inp.GetConnectedSources()[0]:
-                    source = inp.GetConnectedSources()[0][0].source
-                    asset = source.GetPrim().GetAttribute('inputs:file')
-                    if asset and asset.Get():
-                        texture = asset.Get()
-            image = shader.GetInput('diffuse_texture')
-            if image and image.Get():
-                texture = image.Get()
+                rgb = _input(shader, key, rgb)
+                texture = _connected_texture(shader, key) or texture
+            image = _input(shader, 'diffuse_texture')
+            texture = image or texture
+            if not usd_textures or uv is None:
+                continue
+            if image:
+                uv = uv * _input(shader, 'texture_scale', (1., 1.)) + _input(shader, 'texture_translate', (0., 0.))
+                rgb = _input(shader, 'diffuse_tint', (1., 1., 1.))
+                break
+            if not texture:
+                # MuJoCo has one RGB map. Use emissive-only artwork for displays.
+                texture = _connected_texture(shader, 'emissiveColor')
+                emission = float(bool(texture))
+            if texture:
+                # Connected USD colors replace the fallback. MuJoCo multiplies it.
+                rgb = (1., 1., 1.)
+                break
     rgb = np.clip(rgb, 0, 1)
     srgb = np.where(rgb <= .0031308, 12.92 * rgb, 1.055 * rgb ** (1 / 2.4) - .055)
-    return (*srgb, float(opacity[0]) if opacity else 1.), texture
+    return (*srgb, float(opacity[0]) if opacity else 1.), texture, uv, emission
 
 
-def _texture(spec, asset, textures):
+def _texture(spec, asset, textures, usd_textures=False):
     path = asset.resolvedPath or asset.path
     if path not in textures:
         resolved = Ar.GetResolver().Resolve(path)
@@ -121,6 +143,9 @@ def _texture(spec, asset, textures):
             raise ValueError(f"Could not resolve USD diffuse texture {path}")
         with Image.open(io.BytesIO(handle.GetBuffer())) as image:
             pixels = np.asarray(image.convert("RGB"))
+            if usd_textures:
+                # USD st starts at the lower left. PIL provides rows from the top.
+                pixels = pixels[::-1]
         name = f'texture{len(textures)}'
         spec.add_texture(name=name, type=mj.mjtTexture.mjTEXTURE_2D, width=pixels.shape[1],
                          height=pixels.shape[0], nchannel=3, data=pixels.ravel())
@@ -128,7 +153,7 @@ def _texture(spec, asset, textures):
     return textures[path]
 
 
-def _add_mesh(spec, body, prim, matrix, part, textures, materials, index):
+def _add_mesh(spec, body, prim, matrix, part, textures, materials, index, usd_textures):
     points, faces, uv, uv_faces, binding = part
     if not len(faces):
         return
@@ -146,15 +171,15 @@ def _add_mesh(spec, body, prim, matrix, part, textures, materials, index):
         # The compiler requires a 3D hull even for a purely visual flat face.
         support = np.eye(3) * max(scale * .001, .0001)
         points = np.vstack((points, support, -support))
-    rgba, texture = _material(binding, UsdGeom.Gprim(prim))
-    texture_name = _texture(spec, texture, textures) if texture and uv_faces is not None else None
-    key = rgba, texture_name
+    rgba, texture, uv, emission = _material(binding, UsdGeom.Gprim(prim), uv, usd_textures)
+    texture_name = _texture(spec, texture, textures, usd_textures) if texture and uv_faces is not None else None
+    key = rgba, texture_name, emission
     if key not in materials:
-        material = spec.add_material(name=f'material{len(materials)}', rgba=rgba)
+        material = spec.add_material(name=f'material{len(materials)}', rgba=rgba, emission=emission)
         if texture_name:
             material.textures[mj.mjtTextureRole.mjTEXROLE_RGB] = texture_name
         materials[key] = material.name
-    uv_args = dict(usertexcoord=uv.ravel(), userfacetexcoord=uv_faces.ravel()) if texture_name else {}
+    uv_args = {'usertexcoord': uv.ravel(), 'userfacetexcoord': uv_faces.ravel()} if texture_name else {}
     name = f'mesh{index}'
     spec.add_mesh(name=name, uservert=points.ravel(), userface=faces.ravel(), maxhullvert=40,
                   inertia=mj.mjtMeshInertia.mjMESH_INERTIA_SHELL, **uv_args)
@@ -165,7 +190,7 @@ def _add_mesh(spec, body, prim, matrix, part, textures, materials, index):
 class VisualScene:
     """One compiled model per clone prototype, shared by cameras and environment rows."""
 
-    def __init__(self, stage, env_root, env_roots, layout):
+    def __init__(self, stage, env_root, env_roots, layout, *, usd_textures=False):
         spec = mj.MjSpec()
         spec.worldbody.add_camera(name="sensor", ipd=0.)
         cache = UsdGeom.XformCache()
@@ -214,7 +239,7 @@ class VisualScene:
                 matrix = inverse @ matrix
             meshes = _mesh_parts(prim) if prim.IsA(UsdGeom.Mesh) else [_primitive(prim)]
             for part in meshes:
-                _add_mesh(spec, body, prim, matrix, part, textures, materials, parts)
+                _add_mesh(spec, body, prim, matrix, part, textures, materials, parts, usd_textures)
                 parts += 1
         self.model = spec.compile()
         self.data = mj.MjData(self.model)

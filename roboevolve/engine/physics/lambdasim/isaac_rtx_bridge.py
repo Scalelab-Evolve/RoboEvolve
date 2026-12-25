@@ -889,6 +889,9 @@ def create_isaac_rtx_renderer(
         from roboevolve.scene.rendering import _renderer_options
 
         _, options = _renderer_options(render_options, "ovrtx")
+        if fluid_records:
+            # A ray must cross both the container walls and the liquid.
+            options.setdefault("extra_transmission_bounces", 4)
         cfg = OVRTXRenderer.make_isaaclab_config(**options)
         renderer = OVRTXRenderer.from_simulation(sim, cfg, object_paths=object_paths).initialize()
         renderer.prepare_stage(active_stage, num_envs)
