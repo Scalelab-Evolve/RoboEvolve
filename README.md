@@ -4,11 +4,9 @@
 
 <p align="center">
   <strong>English</strong> · <a href="docs/README_zh.md">简体中文</a>
-  <!--
   &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/roboevolve.github.io/?lang=en">Website</a>
   &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/roboevolve.github.io/?lang=en#tasks">Demos</a>
   &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/roboevolve.github.io/leaderboard.html?lang=en">Leaderboard</a>
-  -->
   &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/docs/en/docs/roboevolve/">Documentation</a>
   &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/docs/en/docs/roboevolve/install/">Installation</a>
   &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/docs/en/docs/roborsibench/">RoboRSIBench</a>
