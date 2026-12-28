@@ -1,6 +1,8 @@
-<h1 align="center">
-  <a href="docs/images/teaser.jpg"><img src="docs/images/teaser.jpg" width="100%" alt="RoboEvolve · Ten ALOHA tasks spanning rigid and articulated objects, fluids and cloth"></a>
-</h1>
+# RoboEvolve
+
+<p align="center">
+  <a href="docs/images/teaser.jpg"><img src="docs/images/teaser.jpg" width="100%" alt="RoboEvolve · ScaleLab × Moore Threads · Ten ALOHA tasks spanning rigid and articulated objects, fluids and cloth"></a>
+</p>
 
 <p align="center">
   <strong>English</strong> · <a href="docs/README_zh.md">简体中文</a>
@@ -12,7 +14,11 @@
   &nbsp;|&nbsp; <a href="https://scalelab-evolve.github.io/docs/en/docs/roborsibench/">RoboRSIBench</a>
 </p>
 
-**RoboEvolve** is a modular simulation platform for robot learning. Collect expert demonstrations and evaluate policies on the same tasks, with shared scenes, language instructions and success criteria.
+## 🤝 Joint Development · [ScaleLab](https://github.com/Scalelab-Evolve) × [Moore Threads](https://en.mthreads.com/)
+
+**RoboEvolve** is a modular simulation platform for robot learning jointly developed by **ScaleLab** and **Moore Threads**. Researchers can collect expert demonstrations and evaluate policies on the same tasks using the same scenes, language instructions and success criteria.
+
+The two teams integrated [LambdaSim](https://github.com/MooreThreads/MT-LambdaSim) from Moore Threads into RoboEvolve to simulate how fabric deforms as a robot folds a shirt and how liquid flows as it pours a drink.
 
 ## 📰 News
 
@@ -25,12 +31,11 @@
 - **Reproducible scenes.** Vary objects and layouts across parallel environments. Recreate a starting layout with the same assets, scene settings, seed and episode ID.
 - **Physics and rendering.** Choose a [physics backend](roboevolve/engine/physics) and a [renderer](roboevolve/engine/renderer) for each task. Pouring and folding use [LambdaSim](https://github.com/MooreThreads/MT-LambdaSim) by default.
 
-## 🤝 Acknowledgments
+## 🙏 Acknowledgments
 
-RoboEvolve builds on [Isaac Lab](https://github.com/isaac-sim/IsaacLab) and [Newton](https://github.com/newton-physics/newton). We thank the following teams for their contributions.
+RoboEvolve builds on [Isaac Lab](https://github.com/isaac-sim/IsaacLab), [Newton](https://github.com/newton-physics/newton), and [LambdaSim](https://github.com/MooreThreads/MT-LambdaSim). We thank the following teams for their contributions.
 
 - **[Manycore Tech Inc.](https://www.manycoretech.com/)** provided the table models used in our tasks. Its SpatialVerse Research Team released the [InteriorGS](https://huggingface.co/datasets/spatialverse/InteriorGS) 3D Gaussian Splatting (3DGS) point clouds used for scene backgrounds.
-- **[Moore Threads](https://en.mthreads.com/)** provided [LambdaSim](https://github.com/MooreThreads/MT-LambdaSim), the simulator we use for cloth deformation in shirt folding and fluid dynamics in drink pouring.
 - **[AutoBio](https://github.com/autobio-bench/AutoBio)** provided the `meshplane` liquid solver used in laboratory tasks.
 
 ## ⚖️ License
